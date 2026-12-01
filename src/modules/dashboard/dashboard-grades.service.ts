@@ -29,6 +29,12 @@ type AbstractGradeRecipe = {
   sources: Array<{ sourceGradeTypeId: number; percentage: number }>;
 };
 
+/** Server-controlled presentation/security options; never populated from HTTP query params. */
+export type DashboardGradeCardOptions = {
+  publishedOnly?: boolean;
+  hideGrades?: boolean;
+};
+
 const DASHBOARD_CREATOR_PERSON_ID = 1;
 const DEFAULT_MAX_GRADE = 100;
 
@@ -233,7 +239,7 @@ export class DashboardGradesService {
   /** Shared by school dashboard and parent app (caller must authorize). */
   async getGradeCardForSchool(
     schoolId: number,
-    query: DashboardGradeCardQueryDto,
+    query: DashboardGradeCardQueryDto & DashboardGradeCardOptions,
   ): Promise<DashboardGradeCardResponseDto> {
     const registration = await this.prisma.registration.findFirst({
       where: {

@@ -1059,7 +1059,6 @@ export class ParentService {
         classId: match.classId,
         sectionId: match.sectionId,
         publishedOnly: true,
-        externalVisibility: true,
         hideGrades: true,
       });
     }
@@ -1086,7 +1085,6 @@ export class ParentService {
       classId: match.classId,
       sectionId: match.sectionId,
       publishedOnly: true,
-      externalVisibility: true,
     });
   }
 
