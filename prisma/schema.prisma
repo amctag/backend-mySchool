@@ -391,6 +391,7 @@ model ClassCourse {
   classId       Int      @map("class_id")
   courseId      Int      @map("course_id")
   yearId        Int      @map("year_id")
+  parentClassCourseId Int? @map("parent_class_course_id")
   coefficient   Decimal  @default(1.0) @db.Decimal(10, 2)
   numberOfHours Int?     @map("number_of_hours") @db.SmallInt
   calculation   Boolean  @default(true)
@@ -405,7 +406,10 @@ model ClassCourse {
   class  Class  @relation(fields: [classId], references: [id], onDelete: Restrict)
   course Course @relation(fields: [courseId], references: [id], onDelete: Restrict)
   year   Year   @relation(fields: [yearId], references: [id], onDelete: Restrict)
+  parentClassCourse ClassCourse? @relation("ClassCourseHierarchy", fields: [parentClassCourseId], references: [id], onDelete: Restrict)
+  childClassCourses ClassCourse[] @relation("ClassCourseHierarchy")
 
+  @@index([classId, yearId, parentClassCourseId])
   @@map("class_courses")
 }
 

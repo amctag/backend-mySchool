@@ -68,6 +68,26 @@ export class DashboardGradeCardCourseDto {
   @ApiProperty({ example: 'Mathematics' })
   courseTitle!: string;
 
+  @ApiPropertyOptional({
+    nullable: true,
+    description: 'Parent ClassCourse.id when this row is a component rolled into a parent; null otherwise',
+  })
+  parentClassCourseId!: number | null;
+
+  @ApiProperty({
+    example: false,
+    description:
+      'True when this parent row has partially entered or unpublished components for at least one assessment; its totals are then withheld rather than shown as complete.',
+  })
+  componentsIncomplete!: boolean;
+
+  @ApiProperty({
+    example: false,
+    description:
+      'True when this parent\'s active component coefficients do not yet add up to the parent coefficient; its component-based total is withheld.',
+  })
+  componentAllocationIncomplete!: boolean;
+
   @ApiProperty({ example: 2 })
   coefficient!: number;
 
@@ -179,6 +199,9 @@ export class DashboardGradeCardCellDto {
 }
 
 export class DashboardGradeCardResponseDto {
+  @ApiProperty({ type: [String], description: 'Internal conflict warnings for direct and component grades' })
+  conflictWarnings!: string[];
+
   @ApiProperty({
     example: true,
     description: 'Whether grade values are available to the external caller.',

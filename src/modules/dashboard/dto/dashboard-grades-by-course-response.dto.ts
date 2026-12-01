@@ -68,6 +68,58 @@ export class DashboardGradeByCourseStudentDto {
 
   @ApiPropertyOptional({ example: 'Good work' })
   comment!: string | null;
+
+  @ApiPropertyOptional({
+    example: 1,
+    nullable: true,
+    description:
+      'Parent sheets only: component courses of this student without a saved score for this assessment (saved 0 counts as graded). Null otherwise.',
+  })
+  missingComponentCount!: number | null;
+
+  @ApiProperty({
+    example: false,
+    description:
+      'True when this student holds both a direct parent grade and component grades for this assessment.',
+  })
+  hasHierarchyConflict!: boolean;
+}
+
+export class DashboardGradeHierarchyContextDto {
+  @ApiPropertyOptional({
+    example: 77,
+    nullable: true,
+    description: 'ClassCourse.id (not Course.id)',
+  })
+  classCourseId!: number | null;
+
+  @ApiPropertyOptional({
+    example: 76,
+    nullable: true,
+    description: 'Parent ClassCourse.id when this course is a component',
+  })
+  parentClassCourseId!: number | null;
+
+  @ApiProperty({ example: true })
+  isParent!: boolean;
+
+  @ApiProperty({
+    example: 3,
+    description: 'Active component courses expected for a parent; 0 otherwise',
+  })
+  componentCount!: number;
+
+  @ApiProperty({
+    example: 2,
+    description: 'Number of students with at least one missing component grade',
+  })
+  studentsWithMissingComponents!: number;
+
+  @ApiProperty({
+    type: [String],
+    description: 'Actual direct-parent/component grade conflicts in this sheet',
+  })
+  conflictWarnings!: string[];
 }
 
 export class DashboardGradeByCourseCandidatesResponseDto {
@@ -82,6 +134,9 @@ export class DashboardGradeByCourseCandidatesResponseDto {
 
   @ApiProperty({ type: [DashboardGradeByCourseStudentDto] })
   students!: DashboardGradeByCourseStudentDto[];
+
+  @ApiProperty({ type: DashboardGradeHierarchyContextDto })
+  hierarchy!: DashboardGradeHierarchyContextDto;
 }
 
 export class DashboardGradeByCourseDetailResponseDto {
@@ -129,4 +184,7 @@ export class DashboardGradeByCourseDetailResponseDto {
 
   @ApiProperty({ type: [DashboardGradeByCourseStudentDto] })
   students!: DashboardGradeByCourseStudentDto[];
+
+  @ApiProperty({ type: DashboardGradeHierarchyContextDto })
+  hierarchy!: DashboardGradeHierarchyContextDto;
 }

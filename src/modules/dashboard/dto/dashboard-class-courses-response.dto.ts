@@ -17,6 +17,18 @@ export class DashboardClassCourseItemDto {
   @ApiProperty({ example: 'Mathematics' })
   courseTitle!: string;
 
+  @ApiPropertyOptional({ nullable: true, example: 12 })
+  parentClassCourseId!: number | null;
+
+  @ApiPropertyOptional({ nullable: true, example: 'Languages' })
+  parentCourseTitle!: string | null;
+
+  @ApiProperty({ example: 0 })
+  childCoefficientTotal!: number;
+
+  @ApiProperty({ example: 10 })
+  remainingCoefficient!: number;
+
   @ApiProperty({ example: 1 })
   yearId!: number;
 

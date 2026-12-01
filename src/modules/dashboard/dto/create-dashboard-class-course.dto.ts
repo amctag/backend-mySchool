@@ -32,6 +32,13 @@ export class CreateDashboardClassCourseDto {
   @Min(1)
   courseId!: number;
 
+  @ApiPropertyOptional({ example: 12, nullable: true })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  parentClassCourseId?: number | null;
+
   @ApiPropertyOptional({
     example: 1,
     description: 'Defaults to the current school year',

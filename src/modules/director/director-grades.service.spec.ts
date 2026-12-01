@@ -77,6 +77,13 @@ describe('DirectorGradesService grade entry roster', () => {
   it('returns canonical parent-linked student names without changing roster identity or order', async () => {
     const prisma = {
       grade: { findFirst: jest.fn().mockResolvedValue(gradeSheetRow()) },
+      // Standalone course: ClassCourse.id 60 differs from Course.id 4.
+      classCourse: {
+        findMany: jest.fn().mockResolvedValue([
+          { id: 60, courseId: 4, parentClassCourseId: null, status: true },
+        ]),
+      },
+      gradeDetail: { findMany: jest.fn().mockResolvedValue([]) },
     };
     const access = { ensureDirectorRole: jest.fn() };
     const service = new DirectorGradesService(prisma as never, access as never);
@@ -91,6 +98,8 @@ describe('DirectorGradesService grade entry roster', () => {
         seatNumber: 1,
         score: null,
         comment: null,
+        missingComponentCount: null,
+        hasHierarchyConflict: false,
       },
       {
         registrationId: 102,
@@ -99,6 +108,8 @@ describe('DirectorGradesService grade entry roster', () => {
         seatNumber: 2,
         score: 18,
         comment: null,
+        missingComponentCount: null,
+        hasHierarchyConflict: false,
       },
       {
         registrationId: 103,
@@ -107,6 +118,8 @@ describe('DirectorGradesService grade entry roster', () => {
         seatNumber: 3,
         score: null,
         comment: null,
+        missingComponentCount: null,
+        hasHierarchyConflict: false,
       },
       {
         registrationId: 104,
@@ -115,6 +128,8 @@ describe('DirectorGradesService grade entry roster', () => {
         seatNumber: 4,
         score: null,
         comment: null,
+        missingComponentCount: null,
+        hasHierarchyConflict: false,
       },
       {
         registrationId: 105,
@@ -123,6 +138,8 @@ describe('DirectorGradesService grade entry roster', () => {
         seatNumber: 5,
         score: null,
         comment: null,
+        missingComponentCount: null,
+        hasHierarchyConflict: false,
       },
     ]);
   });
@@ -130,6 +147,13 @@ describe('DirectorGradesService grade entry roster', () => {
   it('loads the linked parent person with the roster query', async () => {
     const prisma = {
       grade: { findFirst: jest.fn().mockResolvedValue(gradeSheetRow()) },
+      // Standalone course: ClassCourse.id 60 differs from Course.id 4.
+      classCourse: {
+        findMany: jest.fn().mockResolvedValue([
+          { id: 60, courseId: 4, parentClassCourseId: null, status: true },
+        ]),
+      },
+      gradeDetail: { findMany: jest.fn().mockResolvedValue([]) },
     };
     const access = { ensureDirectorRole: jest.fn() };
     const service = new DirectorGradesService(prisma as never, access as never);

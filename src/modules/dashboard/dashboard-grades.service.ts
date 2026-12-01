@@ -9,6 +9,7 @@ import { PrismaService } from '../../database/prisma/prisma.service';
 import { DashboardGradesByCourseQueryDto } from './dto/dashboard-grades-by-course-query.dto';
 import {
   DashboardGradeByCourseCandidatesResponseDto,
+  DashboardGradeHierarchyContextDto,
   DashboardGradeByCourseDetailResponseDto,
   DashboardGradeByCourseItemDto,
   DashboardGradesByCourseResponseDto,
@@ -23,6 +24,14 @@ import { SaveDashboardGradeByCourseDto } from './dto/save-dashboard-grade-by-cou
 import { SaveDashboardGradeTypeDto } from './dto/save-dashboard-grade-type.dto';
 import { DashboardGradeTypeListItemDto } from './dto/dashboard-grade-types-list-response.dto';
 import { studentNameFromRow } from './student-name';
+import {
+  GradeHierarchyDiagnostics,
+  StudentHierarchyStatus,
+  findGradeHierarchy,
+  guardGradeSheetWrite,
+  loadGradeHierarchyDiagnostics,
+  runSerializableTransaction,
+} from '../grades/grade-hierarchy';
 
 type AbstractGradeRecipe = {
   gradeTypeId: number;
@@ -33,6 +42,8 @@ type AbstractGradeRecipe = {
 export type DashboardGradeCardOptions = {
   publishedOnly?: boolean;
   hideGrades?: boolean;
+  /** Internal-only diagnostics. External callers (parents/students) must pass false. */
+  includeConflictWarnings?: boolean;
 };
 
 const DASHBOARD_CREATOR_PERSON_ID = 1;
@@ -425,10 +436,48 @@ export class DashboardGradesService {
           })
         : [];
 
+    // Parent course id -> component course ids. Only components whose parent
+    // ClassCourse is active on this card are rolled up; a component whose
+    // parent is inactive keeps its standalone behaviour.
+    const childrenByParent = new Map<number, number[]>();
+    for (const item of classCourses) {
+      if (item.parentClassCourseId == null) {
+        continue;
+      }
+      const parent = classCourses.find(
+        (candidate) => candidate.id === item.parentClassCourseId,
+      );
+      if (!parent) {
+        continue;
+      }
+      const children = childrenByParent.get(parent.courseId) ?? [];
+      children.push(item.courseId);
+      childrenByParent.set(parent.courseId, children);
+    }
+    const childCourseIds = new Set([...childrenByParent.values()].flat());
+    // Parents whose active components do not yet cover the parent
+    // coefficient (allocation in progress, e.g. 40 of 60). Component marks are
+    // never scaled up, so such a parent cannot show a completed total.
+    const coefficientByCourseId = new Map(
+      classCourses.map((item) => [item.courseId, Number(item.coefficient)]),
+    );
+    const allocationIncompleteParentIds = new Set<number>();
+    for (const [parentCourseId, componentIds] of childrenByParent) {
+      const allocated = componentIds.reduce(
+        (sum, id) => sum + (coefficientByCourseId.get(id) ?? 0),
+        0,
+      );
+      const parentCoefficient = coefficientByCourseId.get(parentCourseId) ?? 0;
+      if (Math.round(allocated * 100) < Math.round(parentCoefficient * 100)) {
+        allocationIncompleteParentIds.add(parentCourseId);
+      }
+    }
+
     const allowedCourseIds = new Set(courseIds);
     const allowedGradeTypeIds = new Set(gradeTypeIds);
 
     const cells: Record<string, DashboardGradeCardCellDto> = {};
+    const conflictWarnings = new Set<string>();
     for (const detail of gradeDetails) {
       const { courseId, gradeTypeId, maxGrade } = detail.gradeSheet;
       if (
@@ -452,33 +501,169 @@ export class DashboardGradesService {
       };
     }
 
+    // External cards only load published rows. Detect a direct parent grade
+    // even when it is still unpublished so component totals do not leak while
+    // the authoritative parent grade is hidden.
+    const hiddenDirectParentKeys = new Set<string>();
+    if (query.publishedOnly && !query.hideGrades && childrenByParent.size > 0) {
+      const parentCourseIds = [...childrenByParent.keys()];
+      const hiddenParentGrades = await this.prisma.gradeDetail.findMany({
+        where: {
+          registrationId: registration.id,
+          grade: { not: null },
+          gradeSheet: {
+            schoolId,
+            sectionId: section.id,
+            courseId: { in: parentCourseIds },
+            ...(gradeTypeIds.length > 0
+              ? { gradeTypeId: { in: gradeTypeIds } }
+              : {}),
+          },
+        },
+        select: {
+          gradeSheet: { select: { courseId: true, gradeTypeId: true } },
+        },
+      });
+      for (const row of hiddenParentGrades) {
+        hiddenDirectParentKeys.add(
+          `${row.gradeSheet.courseId}-${row.gradeSheet.gradeTypeId}`,
+        );
+      }
+    }
+
+    // A parent total is only meaningful when every component has a saved
+    // score. Partially entered or partially published components are never
+    // counted as zero: the parent cell stays empty and the parent/assessment
+    // is flagged incomplete. A direct parent grade always takes priority and
+    // component marks are never added to it. Types calculated from an
+    // expression are combined afterwards by applyAbstractGradeScores.
+    const incompleteParentKeys = new Set<string>();
+    for (const [parentCourseId, componentCourseIds] of query.hideGrades
+      ? []
+      : childrenByParent) {
+      for (const gradeTypeId of gradeTypeIds) {
+        if (calculatedTypeIds.has(gradeTypeId)) {
+          continue;
+        }
+        const key = `${parentCourseId}-${gradeTypeId}`;
+        const existing = cells[key];
+        const childCells = componentCourseIds.map(
+          (childCourseId) => cells[`${childCourseId}-${gradeTypeId}`],
+        );
+        const scoredChildren = childCells.filter(
+          (cell): cell is DashboardGradeCardCellDto =>
+            cell?.score != null && !Number.isNaN(Number(cell.score)),
+        );
+
+        if (existing?.score != null) {
+          if (scoredChildren.length > 0) {
+            conflictWarnings.add(
+              `Course ${parentCourseId}, assessment ${gradeTypeId}: a direct parent grade and component grades both exist; the direct parent grade is used and component grades were not added to it.`,
+            );
+          }
+          continue;
+        }
+        if (hiddenDirectParentKeys.has(key)) {
+          // The authoritative direct grade is not published yet.
+          incompleteParentKeys.add(key);
+          continue;
+        }
+        if (scoredChildren.length === 0) {
+          // Nothing entered: same as any course without a grade.
+          continue;
+        }
+        if (
+          scoredChildren.length < childCells.length ||
+          allocationIncompleteParentIds.has(parentCourseId)
+        ) {
+          incompleteParentKeys.add(key);
+          continue;
+        }
+
+        const score = scoredChildren.reduce(
+          (sum, cell) => sum + Number(cell.score),
+          0,
+        );
+        const maxGrade = scoredChildren.reduce(
+          (sum, cell) => sum + Number(cell.maxGrade ?? 0),
+          0,
+        );
+        cells[key] = {
+          score: Math.round(score * 100) / 100,
+          maxGrade: maxGrade > 0 ? Math.round(maxGrade * 100) / 100 : null,
+          comment: existing?.comment ?? null,
+          display: null,
+        };
+      }
+    }
+
     this.applyAbstractGradeScores(courseIds, abstractRecipes, cells);
+
+    // An expression fed by an incomplete parent total is itself incomplete.
+    let propagated = true;
+    while (propagated) {
+      propagated = false;
+      for (const parentCourseId of childrenByParent.keys()) {
+        for (const recipe of abstractRecipes) {
+          const key = `${parentCourseId}-${recipe.gradeTypeId}`;
+          if (incompleteParentKeys.has(key)) {
+            continue;
+          }
+          if (
+            recipe.sources.some((source) =>
+              incompleteParentKeys.has(
+                `${parentCourseId}-${source.sourceGradeTypeId}`,
+              ),
+            )
+          ) {
+            incompleteParentKeys.add(key);
+            delete cells[key];
+            propagated = true;
+          }
+        }
+      }
+    }
+    const incompleteParentTypeIds = new Set(
+      [...incompleteParentKeys].map((key) => Number(key.split('-')[1])),
+    );
+    const incompleteParentCourseIds = new Set(
+      [...incompleteParentKeys].map((key) => Number(key.split('-')[0])),
+    );
 
     const averageScale = Number(gradeFormRow?.average ?? 0);
     const passMinimum = Number(gradeFormRow?.minimum ?? 0);
     const gradeFormatId = Number(gradeFormRow?.gradeFormatId ?? 1);
-    const coefficientsTotal = classCourses.reduce(
-      (sum, item) => sum + Number(item.coefficient),
-      0,
-    );
+    // Components are already represented by their parent's coefficient.
+    const coefficientsTotal = classCourses
+      .filter((item) => !childCourseIds.has(item.courseId))
+      .reduce((sum, item) => sum + Number(item.coefficient), 0);
     const summaryTypeIds = gradeFormDetails
       .filter((item) => !calculatedTypeIds.has(item.gradeTypeId))
       .map((item) => item.gradeTypeId);
 
     const courses = classCourses.map((item) => {
       const coefficient = Number(item.coefficient);
-      const summary = this.calculateCourseSummary(
-        item.courseId,
-        coefficient,
-        summaryTypeIds,
-        cells,
-        averageScale,
-        passMinimum,
-      );
+      const summary = incompleteParentCourseIds.has(item.courseId)
+        ? { marksSum: null, scaledAverage: null, passed: null }
+        : this.calculateCourseSummary(
+            item.courseId,
+            coefficient,
+            summaryTypeIds,
+            cells,
+            averageScale,
+            passMinimum,
+          );
       return {
         classCourseId: item.id,
         courseId: item.courseId,
         courseTitle: item.course.title,
+        parentClassCourseId: childCourseIds.has(item.courseId)
+          ? item.parentClassCourseId
+          : null,
+        componentsIncomplete: incompleteParentCourseIds.has(item.courseId),
+        componentAllocationIncomplete: allocationIncompleteParentIds.has(
+          item.courseId,
+        ),
         coefficient,
         marksSum: summary.marksSum,
         scaledAverage: summary.scaledAverage,
@@ -522,17 +707,21 @@ export class DashboardGradesService {
         (sum, row) => sum + Number(row.percentage),
         0,
       );
-      const typeSummary = this.calculateGradeTypeSummary(
-        item.gradeTypeId,
-        courses.map((course) => ({
-          courseId: course.courseId,
-          coefficient: course.coefficient,
-        })),
-        cells,
-        coefficientsTotal,
-        averageScale,
-        passMinimum,
-      );
+      const typeSummary = incompleteParentTypeIds.has(item.gradeTypeId)
+        ? { marksSum: null, scaledAverage: null, passed: null }
+        : this.calculateGradeTypeSummary(
+            item.gradeTypeId,
+            courses
+              .filter((course) => !childCourseIds.has(course.courseId))
+              .map((course) => ({
+                courseId: course.courseId,
+                coefficient: course.coefficient,
+              })),
+            cells,
+            coefficientsTotal,
+            averageScale,
+            passMinimum,
+          );
       return {
         detailId: item.id,
         gradeTypeId: item.gradeTypeId,
@@ -556,6 +745,10 @@ export class DashboardGradesService {
 
     return {
       gradesAvailable: !query.hideGrades,
+      conflictWarnings:
+        query.includeConflictWarnings === false || query.hideGrades
+          ? []
+          : [...conflictWarnings],
       student: {
         registrationId: registration.id,
         studentId: registration.student.id,
@@ -581,7 +774,7 @@ export class DashboardGradesService {
       courses,
       gradeTypes,
       cells,
-      coefficientsTotal,
+      coefficientsTotal: query.hideGrades ? 0 : coefficientsTotal,
     };
   }
 
@@ -869,7 +1062,62 @@ export class DashboardGradesService {
     id: number,
   ): Promise<DashboardGradeByCourseDetailResponseDto> {
     const row = await this.findGradeSheetForSchool(user.schoolId, id);
-    return this.toDetail(row as unknown as GradeSheetRecord);
+    const diagnostics = await this.sheetHierarchyDiagnostics(user.schoolId, {
+      classId: row.section.classId,
+      yearId: row.section.year.id,
+      sectionId: row.section.id,
+      courseId: row.course.id,
+      gradeTypeId: row.gradeType.id,
+      registrationIds: row.details.map((detail) => detail.registrationId),
+    });
+    return this.toDetail(row as unknown as GradeSheetRecord, diagnostics);
+  }
+
+  private async sheetHierarchyDiagnostics(
+    schoolId: number,
+    params: {
+      classId: number;
+      yearId: number;
+      sectionId: number;
+      courseId: number;
+      gradeTypeId: number;
+      registrationIds: number[];
+    },
+  ): Promise<GradeHierarchyDiagnostics> {
+    const hierarchy = await findGradeHierarchy(this.prisma, {
+      schoolId,
+      classId: params.classId,
+      yearId: params.yearId,
+      courseId: params.courseId,
+    });
+    return loadGradeHierarchyDiagnostics(this.prisma, hierarchy, {
+      schoolId,
+      sectionId: params.sectionId,
+      gradeTypeId: params.gradeTypeId,
+      registrationIds: params.registrationIds,
+    });
+  }
+
+  private hierarchyContext(
+    diagnostics: GradeHierarchyDiagnostics,
+  ): DashboardGradeHierarchyContextDto {
+    return {
+      ...diagnostics.metadata,
+      studentsWithMissingComponents: diagnostics.studentsWithMissingComponents,
+      conflictWarnings: diagnostics.conflictWarnings,
+    };
+  }
+
+  private studentHierarchyStatus(
+    diagnostics: GradeHierarchyDiagnostics,
+    registrationId: number,
+  ): StudentHierarchyStatus {
+    return (
+      diagnostics.byRegistration.get(registrationId) ?? {
+        missingComponentCount: null,
+        hasHierarchyConflict: false,
+      }
+    );
   }
 
   async getGradeByCourseCandidates(
@@ -943,8 +1191,17 @@ export class DashboardGradesService {
         detail,
       ]),
     );
+    const diagnostics = await this.sheetHierarchyDiagnostics(user.schoolId, {
+      classId: section.classId,
+      yearId: section.yearId,
+      sectionId,
+      courseId,
+      gradeTypeId,
+      registrationIds: registrations.map((registration) => registration.id),
+    });
 
     return {
+      hierarchy: this.hierarchyContext(diagnostics),
       gradeSheetId: existing?.id ?? null,
       maxGrade: existing ? Number(existing.maxGrade) : DEFAULT_MAX_GRADE,
       publishDate: existing?.publishDate
@@ -958,6 +1215,7 @@ export class DashboardGradesService {
           studentName: studentNameFromRow(registration.student).studentFullName,
           grade: detail?.grade == null ? null : Number(detail.grade),
           comment: detail?.comment ?? null,
+          ...this.studentHierarchyStatus(diagnostics, registration.id),
         };
       }),
     };
@@ -1006,7 +1264,20 @@ export class DashboardGradesService {
       ? new Date(`${body.publishDate}T00:00:00.000Z`)
       : null;
 
-    const gradeId = await this.prisma.$transaction(async (tx) => {
+    const gradeId = await runSerializableTransaction(this.prisma, async (tx) => {
+      await guardGradeSheetWrite(tx, {
+        schoolId: user.schoolId,
+        classId: section.classId,
+        yearId: section.yearId,
+        sectionId: body.sectionId,
+        courseId: body.courseId,
+        gradeTypeId: body.gradeTypeId,
+        entries: body.entries.map((entry) => ({
+          registrationId: entry.registrationId,
+          score: entry.grade,
+        })),
+      });
+
       const existing = await tx.grade.findFirst({
         where: {
           schoolId: user.schoolId,
@@ -1268,8 +1539,10 @@ export class DashboardGradesService {
 
   private toDetail(
     row: GradeSheetRecord,
+    diagnostics: GradeHierarchyDiagnostics,
   ): DashboardGradeByCourseDetailResponseDto {
     return {
+      hierarchy: this.hierarchyContext(diagnostics),
       id: row.id,
       yearId: row.section.year.id,
       yearTitle: row.section.year.title,
@@ -1291,6 +1564,7 @@ export class DashboardGradesService {
           .studentFullName,
         grade: detail.grade == null ? null : Number(detail.grade),
         comment: detail.comment,
+        ...this.studentHierarchyStatus(diagnostics, detail.registrationId),
       })),
     };
   }

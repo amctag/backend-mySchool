@@ -1,4 +1,4 @@
-import { ApiPropertyOptional } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
 import {
   IsArray,
@@ -81,12 +81,56 @@ export class DirectorGradeStudentDto {
   seatNumber!: number;
   score!: number | null;
   comment!: string | null;
+  /** Parent sheets only: this student's components without a saved score (0 counts as graded). Null otherwise. */
+  missingComponentCount!: number | null;
+  /** True when this student holds both a direct parent grade and component grades for this assessment. */
+  hasHierarchyConflict!: boolean;
 }
 export class DirectorGradeDetailDto extends DirectorGradeSheetDto {
   gradeSheetId!: number | null;
   isMain!: boolean;
   canPublish!: boolean;
   students!: DirectorGradeStudentDto[];
+
+  @ApiPropertyOptional({
+    nullable: true,
+    description:
+      'ClassCourse.id of this course in the class/year (not Course.id)',
+  })
+  classCourseId!: number | null;
+
+  @ApiPropertyOptional({
+    nullable: true,
+    description:
+      'Parent ClassCourse.id when this course is a component; null for parent and standalone courses',
+  })
+  parentClassCourseId!: number | null;
+
+  @ApiProperty({
+    example: true,
+    description: 'True when this course has component courses',
+  })
+  isParent!: boolean;
+
+  @ApiProperty({
+    example: 3,
+    description: 'Active component courses expected for a parent; 0 otherwise',
+  })
+  componentCount!: number;
+
+  @ApiProperty({
+    example: 2,
+    description:
+      'Sheet-level summary kept for compatibility: the NUMBER OF STUDENTS with at least one missing component grade. Use students[].missingComponentCount for per-student values.',
+  })
+  missingComponentCount!: number;
+
+  @ApiProperty({
+    type: [String],
+    description:
+      'Internal warnings describing actual direct-parent/component grade conflicts in this sheet',
+  })
+  conflictWarnings!: string[];
 }
 export class DirectorGradeSheetsResponseDto {
   items!: DirectorGradeSheetDto[];

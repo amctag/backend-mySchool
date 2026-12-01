@@ -57,7 +57,12 @@ describe('TeacherGradesService grade entry roster', () => {
       },
       classCourse: {
         findFirst: jest.fn().mockResolvedValue({ coefficient: 20 }),
+        // Standalone course: ClassCourse.id 60 differs from Course.id 4.
+        findMany: jest.fn().mockResolvedValue([
+          { id: 60, courseId: 4, parentClassCourseId: null, status: true },
+        ]),
       },
+      gradeDetail: { findMany: jest.fn().mockResolvedValue([]) },
       school: {
         findUnique: jest
           .fn()

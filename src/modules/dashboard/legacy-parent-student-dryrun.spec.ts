@@ -159,9 +159,59 @@ describe("legacy parent/student migration rules", () => {
   });
 });
 
-describe("legacy parent/student dry-run binary", () => {
+/**
+ * The dry-run binary opens a real PostgreSQL connection and calls
+ * dotenv.config(), which would fall back to the DATABASE_URL in .env
+ * (production) whenever the variable is missing. Fail closed: these tests run
+ * only against an explicitly configured, local, isolated database, and the
+ * child process always receives that URL; it never inherits DATABASE_URL.
+ *
+ *   LEGACY_DRYRUN_TEST_DATABASE_URL=postgresql://user:pass@127.0.0.1:5432/legacy_test \
+ *     npx jest src/modules/dashboard/legacy-parent-student-dryrun.spec.ts
+ *
+ * The expected counts require that database to hold the legacy target state.
+ */
+const LEGACY_DB_URL = process.env.LEGACY_DRYRUN_TEST_DATABASE_URL?.trim() || null;
+const LOCAL_DB_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const PRODUCTION_DB_NAMES = new Set(["amctag"]);
+
+function assertIsolatedLegacyDatabase(rawUrl: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error("LEGACY_DRYRUN_TEST_DATABASE_URL is not a valid URL");
+  }
+  if (parsed.protocol !== "postgresql:" && parsed.protocol !== "postgres:") {
+    throw new Error("LEGACY_DRYRUN_TEST_DATABASE_URL must be a PostgreSQL URL");
+  }
+  if (!LOCAL_DB_HOSTS.has(parsed.hostname)) {
+    throw new Error(
+      `Refusing legacy dry-run tests: host "${parsed.hostname}" is not a local isolated database`,
+    );
+  }
+  if (PRODUCTION_DB_NAMES.has(parsed.pathname.replace(/^\//, ""))) {
+    throw new Error(
+      "Refusing legacy dry-run tests: the production database name was supplied",
+    );
+  }
+}
+
+if (LEGACY_DB_URL) {
+  assertIsolatedLegacyDatabase(LEGACY_DB_URL);
+}
+
+/** Child-process env pinned to the isolated database. */
+function isolatedEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, DATABASE_URL: LEGACY_DB_URL! };
+}
+
+const describeBinary = LEGACY_DB_URL ? describe : describe.skip;
+
+describeBinary("legacy parent/student dry-run binary", () => {
   it("plans 235 parents, 320 students, 320 links with 1 orphan and 30 broken skips", async () => {
     const { stdout, stderr } = await execFileAsync("node", [SCRIPT], {
+      env: isolatedEnv(),
       timeout: 240000,
       maxBuffer: 8 * 1024 * 1024,
     });
@@ -200,6 +250,7 @@ describe("legacy parent/student dry-run binary", () => {
     // Dry-run performs zero writes: two consecutive runs agree on counts.
     const before = JSON.parse((stdout.match(/BEFORE_COUNTS (\{.*\})/) ?? [])[1]);
     const second = await execFileAsync("node", [SCRIPT], {
+      env: isolatedEnv(),
       timeout: 240000,
       maxBuffer: 8 * 1024 * 1024,
     });
@@ -213,6 +264,7 @@ describe("legacy parent/student dry-run binary", () => {
 
   it("refuses --commit without a batch tag and never writes in tests", async () => {
     const run = await execFileAsync("node", [SCRIPT, "--commit"], {
+      env: isolatedEnv(),
       timeout: 120000,
     }).catch((e: { stdout?: string; stderr?: string }) => e);
     const output = `${(run as { stdout?: string }).stdout ?? ""}${(run as { stderr?: string }).stderr ?? ""}`;

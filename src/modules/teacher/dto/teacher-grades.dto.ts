@@ -88,6 +88,28 @@ export class TeacherGradeCourseOptionDto {
 
   @ApiProperty({ example: 2 })
   coefficient!: number;
+
+  @ApiPropertyOptional({
+    example: 77,
+    nullable: true,
+    description:
+      'ClassCourse.id of this course in the class/year (not Course.id)',
+  })
+  classCourseId!: number | null;
+
+  @ApiPropertyOptional({
+    example: 76,
+    nullable: true,
+    description:
+      'Parent ClassCourse.id when this course is a component; null otherwise',
+  })
+  parentClassCourseId!: number | null;
+
+  @ApiProperty({
+    example: false,
+    description: 'True when this course has component courses',
+  })
+  isParent!: boolean;
 }
 
 export class TeacherGradeSectionOptionDto {
@@ -207,6 +229,21 @@ export class TeacherGradeEntryStudentDto {
 
   @ApiPropertyOptional({ example: 'Strong work', nullable: true })
   comment!: string | null;
+
+  @ApiPropertyOptional({
+    example: 1,
+    nullable: true,
+    description:
+      'Parent sheets only: component courses of this student without a saved score for this assessment (saved 0 counts as graded). Null for component and standalone sheets.',
+  })
+  missingComponentCount!: number | null;
+
+  @ApiProperty({
+    example: false,
+    description:
+      'True when this student holds both a direct parent grade and component grades for this assessment.',
+  })
+  hasHierarchyConflict!: boolean;
 }
 
 export class TeacherGradeEntryContextDto {
@@ -267,6 +304,48 @@ export class TeacherGradeEntryContextDto {
 
   @ApiProperty({ type: [TeacherGradeEntryStudentDto] })
   students!: TeacherGradeEntryStudentDto[];
+
+  @ApiPropertyOptional({
+    example: 77,
+    nullable: true,
+    description:
+      'ClassCourse.id of this course in the class/year (not Course.id)',
+  })
+  classCourseId!: number | null;
+
+  @ApiPropertyOptional({
+    example: 76,
+    nullable: true,
+    description:
+      'Parent ClassCourse.id when this course is a component; null for parent and standalone courses',
+  })
+  parentClassCourseId!: number | null;
+
+  @ApiProperty({
+    example: true,
+    description: 'True when this course has component courses',
+  })
+  isParent!: boolean;
+
+  @ApiProperty({
+    example: 3,
+    description: 'Active component courses expected for a parent; 0 otherwise',
+  })
+  componentCount!: number;
+
+  @ApiProperty({
+    example: 2,
+    description:
+      'Sheet-level summary kept for compatibility: the NUMBER OF STUDENTS with at least one missing component grade. It is not a per-student count; use students[].missingComponentCount for that.',
+  })
+  missingComponentCount!: number;
+
+  @ApiProperty({
+    type: [String],
+    description:
+      'Internal warnings describing actual direct-parent/component grade conflicts in this sheet',
+  })
+  conflictWarnings!: string[];
 }
 
 export class TeacherStudentGradeEntryDto {

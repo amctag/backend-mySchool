@@ -13,6 +13,15 @@ import {
 import { DirectorAccessService } from './director-access.service';
 import { studentNameFromRow } from '../dashboard/student-name';
 import {
+  GradeHierarchyDiagnostics,
+  buildGradeHierarchy,
+  describeGradeHierarchy,
+  findGradeHierarchy,
+  guardGradeSheetWrite,
+  loadGradeHierarchyDiagnostics,
+  runSerializableTransaction,
+} from '../grades/grade-hierarchy';
+import {
   DirectorGradeDetailDto,
   DirectorGradeEntryQueryDto,
   DirectorGradeOptionsResponseDto,
@@ -21,6 +30,18 @@ import {
   DirectorGradesQueryDto,
   SaveDirectorGradeSheetDto,
 } from './dto/director-grades.dto';
+
+/** Fields of a saved sheet or a new-entry context needed for hierarchy metadata. */
+type DirectorHierarchySheet = {
+  courseId: number;
+  gradeTypeId: number;
+  sectionId: number;
+  section: {
+    classId: number;
+    yearId: number;
+    registrations: Array<{ id: number }>;
+  };
+};
 @Injectable()
 export class DirectorGradesService {
   constructor(
@@ -81,12 +102,27 @@ export class DirectorGradesService {
               course.classId === section.classId &&
               course.yearId === section.yearId,
           )
-          .map((course) => ({
-            id: course.courseId,
-            title: course.course.title,
-            coefficient: Number(course.coefficient),
-            assignmentId: course.id,
-          })),
+          .map((course) => {
+            const hierarchy = describeGradeHierarchy(
+              buildGradeHierarchy(
+                courses.filter(
+                  (row) =>
+                    row.classId === course.classId &&
+                    row.yearId === course.yearId,
+                ),
+                course.courseId,
+              ),
+            );
+            return {
+              id: course.courseId,
+              title: course.course.title,
+              coefficient: Number(course.coefficient),
+              assignmentId: course.id,
+              classCourseId: course.id,
+              parentClassCourseId: hierarchy.parentClassCourseId,
+              isParent: hierarchy.isParent,
+            };
+          }),
       });
       classes.set(section.classId, classOption);
     }
@@ -152,25 +188,46 @@ export class DirectorGradesService {
   ): Promise<DirectorGradeDetailDto> {
     this.ensure(u);
     let row: any;
-    if ('gradeId' in q)
+    if ('gradeId' in q) {
       row = await this.prisma.grade.findFirst({
         where: { id: q.gradeId, schoolId: u.schoolId },
         include: this.detailInclude(),
       });
-    else
-      row = await this.prisma.grade.findFirst({
-        where: {
-          schoolId: u.schoolId,
-          sectionId: q.sectionId,
-          courseId: q.courseId,
-          gradeTypeId: q.gradeTypeId,
-        },
-        include: this.detailInclude(),
-      });
-    if (!row && !('gradeId' in q))
-      row = await this.context(u, q.sectionId, q.courseId, q.gradeTypeId);
-    if (!row) throw new NotFoundException('Grade sheet not found');
-    return this.detailDto(row);
+      if (!row) throw new NotFoundException('Grade sheet not found');
+    } else {
+      // Existing sheet first so saved marks are never replaced by an empty
+      // context; only build a new-entry context when no sheet exists yet.
+      row =
+        (await this.prisma.grade.findFirst({
+          where: {
+            schoolId: u.schoolId,
+            sectionId: q.sectionId,
+            courseId: q.courseId,
+            gradeTypeId: q.gradeTypeId,
+          },
+          include: this.detailInclude(),
+        })) ?? (await this.context(u, q.sectionId, q.courseId, q.gradeTypeId));
+    }
+    const diagnostics = await this.hierarchyDiagnostics(u.schoolId, row);
+    return this.detailDto(row, diagnostics);
+  }
+  /** Hierarchy metadata for the sheet's real ClassCourse assignment. */
+  private async hierarchyDiagnostics(
+    schoolId: number,
+    sheet: DirectorHierarchySheet,
+  ): Promise<GradeHierarchyDiagnostics> {
+    const hierarchy = await findGradeHierarchy(this.prisma, {
+      schoolId,
+      classId: sheet.section.classId,
+      yearId: sheet.section.yearId,
+      courseId: sheet.courseId,
+    });
+    return loadGradeHierarchyDiagnostics(this.prisma, hierarchy, {
+      schoolId,
+      sectionId: sheet.sectionId,
+      gradeTypeId: sheet.gradeTypeId,
+      registrationIds: sheet.section.registrations.map((r) => r.id),
+    });
   }
   async save(
     u: AuthenticatedDirector,
@@ -214,7 +271,19 @@ export class DirectorGradesService {
           `Score cannot be greater than max grade (${b.maxGrade})`,
         );
     }
-    const id = await this.prisma.$transaction(async (tx) => {
+    const id = await runSerializableTransaction(this.prisma, async (tx) => {
+      await guardGradeSheetWrite(tx, {
+        schoolId: u.schoolId,
+        classId: section.classId,
+        yearId: section.yearId,
+        sectionId: section.id,
+        courseId: b.courseId,
+        gradeTypeId: b.gradeTypeId,
+        entries: b.entries.map((e) => ({
+          registrationId: e.registrationId,
+          score: e.score,
+        })),
+      });
       const old = await tx.grade.findFirst({
         where: {
           schoolId: u.schoolId,
@@ -424,7 +493,10 @@ export class DirectorGradesService {
       scoredCount: details.filter((d) => d.grade != null).length,
     };
   }
-  private detailDto(r: any): DirectorGradeDetailDto {
+  private detailDto(
+    r: any,
+    diagnostics: GradeHierarchyDiagnostics,
+  ): DirectorGradeDetailDto {
     const base = this.sheetDto(r);
     const map = new Map<number, any>(
       r.details.map((d: any) => [d.registrationId, d]),
@@ -434,6 +506,12 @@ export class DirectorGradesService {
       gradeSheetId: r.id || null,
       isMain: !!r.gradeType.isMain,
       canPublish: true,
+      classCourseId: diagnostics.metadata.classCourseId,
+      parentClassCourseId: diagnostics.metadata.parentClassCourseId,
+      isParent: diagnostics.metadata.isParent,
+      componentCount: diagnostics.metadata.componentCount,
+      missingComponentCount: diagnostics.studentsWithMissingComponents,
+      conflictWarnings: diagnostics.conflictWarnings,
       students: r.section.registrations.map((x: any, i: number) => {
         const d: any = map.get(x.id);
         const p = x.student?.person ?? x.person;
@@ -453,6 +531,10 @@ export class DirectorGradesService {
           seatNumber: i + 1,
           score: d?.grade == null ? null : Number(d.grade),
           comment: d?.comment ?? null,
+          ...(diagnostics.byRegistration.get(x.id) ?? {
+            missingComponentCount: null,
+            hasHierarchyConflict: false,
+          }),
         };
       }),
     };

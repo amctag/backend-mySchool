@@ -17,11 +17,21 @@ import {
 import { DashboardCourseItemDto } from './dto/dashboard-course-item.dto';
 import { UpdateDashboardClassCourseDto } from './dto/update-dashboard-class-course.dto';
 import { UpdateDashboardCourseDto } from './dto/update-dashboard-course.dto';
+import {
+  assertNoGradeConflictForHierarchyMove,
+  lockClassCourseRows,
+  runSerializableTransaction,
+} from '../grades/grade-hierarchy';
+
+const HIERARCHY_RETRY_MESSAGE =
+  'Could not safely update the course hierarchy because another request changed it; please retry';
 
 const classCourseInclude = {
   class: { select: { id: true, className: true } },
-  course: { select: { id: true, title: true } },
+  course: { select: { id: true, title: true, schoolId: true } },
   year: { select: { id: true, title: true, isCurrent: true } },
+  parentClassCourse: { select: { id: true, course: { select: { title: true } } } },
+  childClassCourses: { select: { coefficient: true } },
 } as const;
 
 type ClassCourseRecord = {
@@ -31,10 +41,14 @@ type ClassCourseRecord = {
   yearId: number;
   coefficient: Prisma.Decimal;
   numberOfHours: number | null;
-  status: boolean; position: number;
+  status: boolean;
+  position: number;
+  parentClassCourseId: number | null;
   class: { id: number; className: string };
-  course: { id: number; title: string };
+  course: { id: number; title: string; schoolId: number };
   year: { id: number; title: string; isCurrent: boolean };
+  parentClassCourse: { id: number; course: { title: string } } | null;
+  childClassCourses: Array<{ coefficient: Prisma.Decimal }>;
 };
 
 @Injectable()
@@ -220,19 +234,38 @@ export class DashboardCoursesService {
     await this.assertCourse(user.schoolId, dto.courseId, true);
     await this.assertYear(user.schoolId, yearId);
     await this.assertUniqueClassCourse(dto.classId, dto.courseId, yearId);
-
-    const row = await this.prisma.classCourse.create({
-      data: {
-        classId: dto.classId,
-        courseId: dto.courseId,
-        yearId,
-        coefficient: dto.coefficient ?? 1,
-        numberOfHours: dto.numberOfHours ?? null,
-        status: dto.status ?? true,
-        position: dto.position ?? 0,
+    const parentClassCourseId = dto.parentClassCourseId ?? null;
+    const coefficient = dto.coefficient ?? 1;
+    const row = await runSerializableTransaction(
+      this.prisma,
+      async (tx) => {
+        await lockClassCourseRows(tx, [parentClassCourseId]);
+        await this.validateHierarchyAssignment(tx, {
+          schoolId: user.schoolId,
+          classId: dto.classId,
+          yearId,
+          courseId: dto.courseId,
+          selfId: null,
+          parentClassCourseId,
+          coefficient,
+          children: [],
+        });
+        return tx.classCourse.create({
+          data: {
+            classId: dto.classId,
+            courseId: dto.courseId,
+            yearId,
+            parentClassCourseId,
+            coefficient,
+            numberOfHours: dto.numberOfHours ?? null,
+            status: dto.status ?? true,
+            position: dto.position ?? 0,
+          },
+          include: classCourseInclude,
+        });
       },
-      include: classCourseInclude,
-    });
+      HIERARCHY_RETRY_MESSAGE,
+    );
     return this.toClassCourseItem(row);
   }
 
@@ -253,19 +286,78 @@ export class DashboardCoursesService {
 
     const position = dto.position !== undefined ? dto.position : existing.position;
 
-    const row = await this.prisma.classCourse.update({
-      where: { id },
-      data: {
-        classId,
-        courseId,
-        yearId,
-        ...(dto.coefficient !== undefined ? { coefficient: dto.coefficient } : {}),
-        ...(dto.numberOfHours !== undefined ? { numberOfHours: dto.numberOfHours } : {}),
-        ...(dto.status !== undefined ? { status: dto.status } : {}),
-        position,
+    const row = await runSerializableTransaction(
+      this.prisma,
+      async (tx) => {
+        const requestedParentId = dto.parentClassCourseId;
+        await lockClassCourseRows(tx, [
+          id,
+          existing.parentClassCourseId,
+          requestedParentId,
+        ]);
+        // Re-read inside the transaction: another request may have changed
+        // the hierarchy after `existing` was loaded.
+        const current = await tx.classCourse.findUniqueOrThrow({
+          where: { id },
+          select: { parentClassCourseId: true, coefficient: true },
+        });
+        const children = await tx.classCourse.findMany({
+          where: { parentClassCourseId: id },
+          select: { id: true, courseId: true, coefficient: true, status: true },
+        });
+        if (
+          dto.status === false &&
+          children.some((child) => child.status)
+        ) {
+          // Deactivating would silently turn its components into standalone
+          // courses and change historical grade-card totals.
+          throw new BadRequestException(
+            'This parent course has active component courses; deactivate or reassign its components before deactivating it',
+          );
+        }
+        await lockClassCourseRows(tx, children.map((child) => child.id));
+        const nextParentId =
+          requestedParentId === undefined
+            ? current.parentClassCourseId
+            : requestedParentId;
+        await this.validateHierarchyAssignment(tx, {
+          schoolId: user.schoolId,
+          classId,
+          yearId,
+          courseId,
+          selfId: id,
+          parentClassCourseId: nextParentId,
+          coefficient:
+            dto.coefficient !== undefined
+              ? dto.coefficient
+              : Number(current.coefficient),
+          children,
+          classYearChanged:
+            classId !== existing.classId || yearId !== existing.yearId,
+        });
+        return tx.classCourse.update({
+          where: { id },
+          data: {
+            classId,
+            courseId,
+            yearId,
+            ...(requestedParentId !== undefined
+              ? { parentClassCourseId: requestedParentId }
+              : {}),
+            ...(dto.coefficient !== undefined
+              ? { coefficient: dto.coefficient }
+              : {}),
+            ...(dto.numberOfHours !== undefined
+              ? { numberOfHours: dto.numberOfHours }
+              : {}),
+            ...(dto.status !== undefined ? { status: dto.status } : {}),
+            position,
+          },
+          include: classCourseInclude,
+        });
       },
-      include: classCourseInclude,
-    });
+      HIERARCHY_RETRY_MESSAGE,
+    );
     return this.toClassCourseItem(row);
   }
 
@@ -274,7 +366,22 @@ export class DashboardCoursesService {
     id: number,
   ): Promise<void> {
     await this.findVisibleClassCourse(user.schoolId, id);
-    await this.prisma.classCourse.delete({ where: { id } });
+    await runSerializableTransaction(
+      this.prisma,
+      async (tx) => {
+        await lockClassCourseRows(tx, [id]);
+        const components = await tx.classCourse.count({
+          where: { parentClassCourseId: id },
+        });
+        if (components > 0) {
+          throw new BadRequestException(
+            'This parent course still has component courses; remove or reassign them before deleting it',
+          );
+        }
+        await tx.classCourse.delete({ where: { id } });
+      },
+      HIERARCHY_RETRY_MESSAGE,
+    );
   }
 
   private async findVisibleClassCourse(
@@ -309,6 +416,10 @@ export class DashboardCoursesService {
       numberOfHours: row.numberOfHours,
       status: row.status,
       position: row.position,
+      parentClassCourseId: row.parentClassCourse?.id ?? null,
+      parentCourseTitle: row.parentClassCourse?.course.title ?? null,
+      childCoefficientTotal: row.childClassCourses.reduce((sum, child) => sum + Number(child.coefficient), 0),
+      remainingCoefficient: Math.max(0, Number(row.coefficient) - row.childClassCourses.reduce((sum, child) => sum + Number(child.coefficient), 0)),
     };
   }
 
@@ -369,6 +480,114 @@ export class DashboardCoursesService {
         'This class already has that course for this year',
       );
     }
+  }
+
+  /**
+   * Validates a ClassCourse's place in the one-level hierarchy. Runs inside
+   * the serializable transaction after the affected rows are locked.
+   */
+  private async validateHierarchyAssignment(
+    tx: Prisma.TransactionClient,
+    params: {
+      schoolId: number;
+      classId: number;
+      yearId: number;
+      courseId: number;
+      selfId: number | null;
+      parentClassCourseId: number | null;
+      coefficient: number;
+      children: Array<{ courseId: number; coefficient: Prisma.Decimal }>;
+      classYearChanged?: boolean;
+    },
+  ): Promise<void> {
+    const { children } = params;
+
+    if (children.length > 0) {
+      if (params.parentClassCourseId != null) {
+        throw new BadRequestException(
+          'A parent course that has component courses cannot become a component of another course',
+        );
+      }
+      if (params.classYearChanged) {
+        throw new BadRequestException(
+          'A parent course with component courses cannot move to another class or academic year; detach its components first',
+        );
+      }
+      const allocated = children.reduce(
+        (sum, child) => sum + Number(child.coefficient),
+        0,
+      );
+      if (params.coefficient < allocated) {
+        throw new BadRequestException(
+          `The parent coefficient cannot be lower than the coefficients already allocated to its components (${allocated})`,
+        );
+      }
+      await assertNoGradeConflictForHierarchyMove(tx, {
+        schoolId: params.schoolId,
+        classId: params.classId,
+        yearId: params.yearId,
+        parentCourseId: params.courseId,
+        childCourseIds: children.map((child) => child.courseId),
+      });
+    }
+
+    if (params.parentClassCourseId == null) {
+      return;
+    }
+    if (params.parentClassCourseId === params.selfId) {
+      throw new BadRequestException('A course cannot be its own parent');
+    }
+
+    const parent = await tx.classCourse.findFirst({
+      where: {
+        id: params.parentClassCourseId,
+        classId: params.classId,
+        yearId: params.yearId,
+        class: { stage: { schoolId: params.schoolId } },
+        course: { schoolId: params.schoolId },
+      },
+      select: {
+        id: true,
+        courseId: true,
+        coefficient: true,
+        parentClassCourseId: true,
+      },
+    });
+    if (!parent) {
+      throw new BadRequestException(
+        'Parent course must belong to the same school, class, and academic year',
+      );
+    }
+    if (parent.parentClassCourseId != null) {
+      throw new BadRequestException(
+        'A component course cannot be selected as a parent; only one hierarchy level is supported',
+      );
+    }
+    if (parent.courseId === params.courseId) {
+      throw new BadRequestException('A course cannot be its own parent');
+    }
+
+    const siblings = await tx.classCourse.aggregate({
+      where: {
+        parentClassCourseId: parent.id,
+        ...(params.selfId != null ? { id: { not: params.selfId } } : {}),
+      },
+      _sum: { coefficient: true },
+    });
+    const allocated = Number(siblings._sum.coefficient ?? 0);
+    if (allocated + params.coefficient > Number(parent.coefficient)) {
+      throw new BadRequestException(
+        `Component coefficients cannot exceed the parent coefficient (${Number(parent.coefficient)}); ${Math.max(0, Number(parent.coefficient) - allocated)} remaining`,
+      );
+    }
+
+    await assertNoGradeConflictForHierarchyMove(tx, {
+      schoolId: params.schoolId,
+      classId: params.classId,
+      yearId: params.yearId,
+      parentCourseId: parent.courseId,
+      childCourseIds: [params.courseId],
+    });
   }
 
   private async currentYearId(schoolId: number): Promise<number | null> {

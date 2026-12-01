@@ -14,6 +14,17 @@ import { PrismaService } from '../../database/prisma/prisma.service';
 import { ParentFcmNotifyService } from '../../fcm/parent-fcm-notify.service';
 import { TeacherAccessService } from './teacher-access.service';
 import { studentNameFromRow } from '../dashboard/student-name';
+import {
+  GradeHierarchyDiagnostics,
+  GradeHierarchyMetadata,
+  StudentHierarchyStatus,
+  buildGradeHierarchy,
+  describeGradeHierarchy,
+  findGradeHierarchy,
+  guardGradeSheetWrite,
+  loadGradeHierarchyDiagnostics,
+  runSerializableTransaction,
+} from '../grades/grade-hierarchy';
 import { TeacherMessageResponseDto } from './dto/teacher-auth.dto';
 import {
   SaveTeacherGradeSheetDto,
@@ -73,9 +84,12 @@ export class TeacherGradesService {
       }),
     ]);
 
-    const coefficientByKey = await this.loadCoefficients(yearId, [
-      ...teaches,
-      ...supervised,
+    const [coefficientByKey, hierarchyByKey] = await Promise.all([
+      this.loadCoefficients(yearId, [...teaches, ...supervised]),
+      this.loadHierarchyMetadata(user.schoolId, yearId, [
+        ...teaches,
+        ...supervised,
+      ]),
     ]);
 
     return {
@@ -83,6 +97,7 @@ export class TeacherGradesService {
         this.mergeTeaches(teaches, supervised),
         coefficientByKey,
         yearId,
+        hierarchyByKey,
       ),
       gradeTypes: gradeTypes.map((item) => ({
         id: item.id,
@@ -269,6 +284,23 @@ export class TeacherGradesService {
     const canPublish = schoolCanPublish || isSupervisor;
     const published = Boolean(existing?.publishDate);
 
+    const hierarchy = await findGradeHierarchy(this.prisma, {
+      schoolId: user.schoolId,
+      classId: assignment.section.classId,
+      yearId: assignment.section.yearId,
+      courseId: query.courseId,
+    });
+    const diagnostics = await loadGradeHierarchyDiagnostics(
+      this.prisma,
+      hierarchy,
+      {
+        schoolId: user.schoolId,
+        sectionId: query.sectionId,
+        gradeTypeId: query.gradeTypeId,
+        registrationIds: registrations.map((row) => row.id),
+      },
+    );
+
     return {
       gradeSheetId: existing?.id ?? null,
       assignmentId: assignment.id,
@@ -301,8 +333,15 @@ export class TeacherGradesService {
           seatNumber: index + 1,
           score: detail?.grade == null ? null : Number(detail.grade),
           comment: detail?.comment ?? null,
+          ...this.studentHierarchyStatus(diagnostics, registration.id),
         };
       }),
+      classCourseId: diagnostics.metadata.classCourseId,
+      parentClassCourseId: diagnostics.metadata.parentClassCourseId,
+      isParent: diagnostics.metadata.isParent,
+      componentCount: diagnostics.metadata.componentCount,
+      missingComponentCount: diagnostics.studentsWithMissingComponents,
+      conflictWarnings: diagnostics.conflictWarnings,
     };
   }
 
@@ -371,9 +410,21 @@ export class TeacherGradesService {
     }
 
     const publishDate = wantsPublish ? parseDateOnly(dto.publishDate!) : null;
-    let sheetId = 0;
+    const sheetId = await runSerializableTransaction(this.prisma, async (tx) => {
+      await guardGradeSheetWrite(tx, {
+        schoolId: user.schoolId,
+        classId: assignment.section.classId,
+        yearId: assignment.section.yearId,
+        sectionId: dto.sectionId,
+        courseId: dto.courseId,
+        gradeTypeId: dto.gradeTypeId,
+        entries: dto.entries.map((entry) => ({
+          registrationId: entry.registrationId,
+          score: entry.score,
+        })),
+      });
 
-    await this.prisma.$transaction(async (tx) => {
+      let savedSheetId: number;
       const existing = await tx.grade.findFirst({
         where: {
           schoolId: user.schoolId,
@@ -397,7 +448,7 @@ export class TeacherGradesService {
             personId: user.id,
           },
         });
-        sheetId = existing.id;
+        savedSheetId = existing.id;
       } else {
         const created = await tx.grade.create({
           data: {
@@ -411,7 +462,7 @@ export class TeacherGradesService {
           },
           select: { id: true },
         });
-        sheetId = created.id;
+        savedSheetId = created.id;
       }
 
       for (const entry of dto.entries) {
@@ -422,7 +473,7 @@ export class TeacherGradesService {
         if (!hasValue) {
           await tx.gradeDetail.deleteMany({
             where: {
-              gradeId: sheetId,
+              gradeId: savedSheetId,
               registrationId: entry.registrationId,
             },
           });
@@ -432,12 +483,12 @@ export class TeacherGradesService {
         await tx.gradeDetail.upsert({
           where: {
             gradeId_registrationId: {
-              gradeId: sheetId,
+              gradeId: savedSheetId,
               registrationId: entry.registrationId,
             },
           },
           create: {
-            gradeId: sheetId,
+            gradeId: savedSheetId,
             registrationId: entry.registrationId,
             grade: entry.score ?? null,
             comment: entry.comment?.trim() || null,
@@ -448,6 +499,8 @@ export class TeacherGradesService {
           },
         });
       }
+
+      return savedSheetId;
     });
 
     const saved = await this.getEntry(user, {
@@ -713,10 +766,60 @@ export class TeacherGradesService {
     );
   }
 
+  /** Hierarchy metadata keyed like loadCoefficients: classId:courseId:yearId. */
+  private async loadHierarchyMetadata(
+    schoolId: number,
+    yearId: number | null,
+    rows: Array<{ section: { classId: number; yearId: number }; courseId: number }>,
+  ): Promise<Map<string, GradeHierarchyMetadata>> {
+    const classYears = new Map<string, { classId: number; yearId: number }>();
+    for (const row of rows) {
+      const classYearId = yearId ?? row.section.yearId;
+      classYears.set(`${row.section.classId}:${classYearId}`, {
+        classId: row.section.classId,
+        yearId: classYearId,
+      });
+    }
+    if (classYears.size === 0) {
+      return new Map();
+    }
+
+    const classCourses = await this.prisma.classCourse.findMany({
+      where: {
+        course: { schoolId },
+        OR: [...classYears.values()],
+      },
+      select: {
+        id: true,
+        classId: true,
+        yearId: true,
+        courseId: true,
+        parentClassCourseId: true,
+        status: true,
+      },
+      orderBy: { id: 'asc' },
+    });
+
+    const result = new Map<string, GradeHierarchyMetadata>();
+    for (const { classId, yearId: classYearId } of classYears.values()) {
+      const scoped = classCourses.filter(
+        (row) => row.classId === classId && row.yearId === classYearId,
+      );
+      for (const row of scoped) {
+        result.set(
+          `${classId}:${row.courseId}:${classYearId}`,
+          describeGradeHierarchy(buildGradeHierarchy(scoped, row.courseId)),
+        );
+      }
+    }
+    return result;
+  }
+
   private groupOptions(
     teaches: AssignedTeach[],
     coefficientByKey: Map<string, number>,
     yearId: number | null,
+    hierarchyByKey: Map<string, GradeHierarchyMetadata> = new Map(),
   ): TeacherGradeClassOptionDto[] {
     const classes = new Map<number, TeacherGradeClassOptionDto>();
 
@@ -748,6 +851,9 @@ export class TeacherGradesService {
         continue;
       }
 
+      const hierarchy = hierarchyByKey.get(
+        `${teach.section.classId}:${teach.courseId}:${yearId ?? teach.section.yearId}`,
+      );
       sectionOption.courses.push({
         id: teach.course.id,
         title: teach.course.title,
@@ -759,6 +865,9 @@ export class TeacherGradesService {
           teach.section.yearId,
           yearId,
         ),
+        classCourseId: hierarchy?.classCourseId ?? null,
+        parentClassCourseId: hierarchy?.parentClassCourseId ?? null,
+        isParent: hierarchy?.isParent ?? false,
       });
     }
 
@@ -844,6 +953,18 @@ export class TeacherGradesService {
         schoolCanPublish || supervisedSectionIds.includes(row.section.id),
       entriesCount: row._count.details,
     };
+  }
+
+  private studentHierarchyStatus(
+    diagnostics: GradeHierarchyDiagnostics,
+    registrationId: number,
+  ): StudentHierarchyStatus {
+    return (
+      diagnostics.byRegistration.get(registrationId) ?? {
+        missingComponentCount: null,
+        hasHierarchyConflict: false,
+      }
+    );
   }
 
   private async teachersCanPublishGrades(schoolId: number): Promise<boolean> {

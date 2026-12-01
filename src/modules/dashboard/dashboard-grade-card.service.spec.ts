@@ -56,7 +56,21 @@ function matches(row: Row, where: Where | undefined): boolean {
     }
     if (expected !== null && typeof expected === 'object') {
       if ('in' in expected) return expected.in.includes(row[key]);
-      if ('not' in expected) return row[key] !== expected.not;
+      if ('not' in expected) {
+        return expected.not === null ? row[key] != null : row[key] !== expected.not;
+      }
+      if ('lte' in expected) {
+        return (
+          row[key] != null &&
+          new Date(row[key]).getTime() <= new Date(expected.lte).getTime()
+        );
+      }
+      if ('gte' in expected) {
+        return (
+          row[key] != null &&
+          new Date(row[key]).getTime() >= new Date(expected.gte).getTime()
+        );
+      }
     }
     return row[key] === expected;
   });
@@ -174,6 +188,8 @@ class FakeGradeStore {
 
   readonly client = {
     $transaction: (fn: (tx: unknown) => Promise<unknown>) => fn(this.client),
+    $queryRaw: async () => [],
+    $executeRaw: async () => 0,
     person: { findUnique: async () => ({ id: 1 }) },
     school: {
       findUnique: async () => ({ teachersCanPublishGrades: true }),
@@ -210,8 +226,10 @@ class FakeGradeStore {
         this.gradeTypes.find((row) => matches(row, where)) ?? null,
     },
     classCourse: {
-      findFirst: async ({ where }: { where: Where }) =>
+      findFirst: async ({ where }: { where: Where; select?: Where }) =>
         this.classCourses.find((row) => matches(row, where)) ?? null,
+      findUnique: async ({ where }: { where: Where }) =>
+        this.classCourses.find((row) => row.id === where.id) ?? null,
       findMany: async ({ where }: { where: Where }) =>
         this.classCourses
           .filter((row) => matches(row, where))
@@ -333,15 +351,17 @@ class FakeGradeStore {
         this.gradeDetails.push(row);
         return row;
       },
-      findMany: async ({ where }: { where: Where }) =>
-        this.gradeDetails
+      findMany: async ({ where }: { where: Where }) => {
+        const { gradeSheet, ...flatWhere } = where;
+        return this.gradeDetails
           .map((row) => this.withSheet(row))
           .filter(
             (row) =>
-              row.registrationId === where.registrationId &&
               row.gradeSheet &&
-              matches(row.gradeSheet, where.gradeSheet),
-          ),
+              matches(row, flatWhere) &&
+              matches(row.gradeSheet, gradeSheet),
+          );
+      },
     },
   };
 }
