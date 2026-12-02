@@ -1502,6 +1502,261 @@ describeIntegration('ClassCourse hierarchy services (PostgreSQL)', () => {
     });
   });
 
+  describe('Class grade report', () => {
+    const fullMarks: Array<[string, number]> = [
+      ['reading', 12],
+      ['grammar', 17],
+      ['text', 18],
+      ['lecture', 16],
+      ['grammaire', 20],
+      ['expression', 15],
+      ['math', 16],
+      ['life', 18],
+      ['religion', 13],
+      ['sports', 7],
+    ];
+    const maxOf = (key: string) =>
+      key === 'math' ? 30 : key === 'sports' ? 10 : 20;
+
+    /** One sheet per course for the term, with per-student scores. */
+    async function seedClass(
+      scoresByStudent: Record<number, Record<string, number | null>>,
+    ) {
+      for (const [key] of fullMarks) {
+        const scores: Record<number, number | null> = {};
+        for (const [registrationId, marks] of Object.entries(scoresByStudent)) {
+          if (key in marks) scores[Number(registrationId)] = marks[key];
+        }
+        if (Object.keys(scores).length > 0) {
+          await sheet(fx, {
+            courseId: fx.c[key as keyof Fx['c']].id,
+            maxGrade: maxOf(key),
+            scores,
+          });
+        }
+      }
+    }
+
+    const report = (extra: { gradeTypeId?: number; sectionId?: number } = {}) =>
+      dashboard.getClassGradeReport(fx.schoolUser, {
+        classId: fx.classId,
+        sectionId: extra.sectionId ?? fx.sectionId,
+        yearId: fx.yearId,
+        ...(extra.gradeTypeId ? { gradeTypeId: extra.gradeTypeId } : {}),
+      });
+
+    it('matches the individual grade card for every student and ranks complete results', async () => {
+      const full = Object.fromEntries(fullMarks);
+      const zeros = Object.fromEntries(fullMarks.map(([k]) => [k, 0]));
+      await seedClass({
+        [fx.reg.amal]: full, // 152/200 = 15.20 -> passed
+        [fx.reg.fadi]: full, // tie with Amal
+        [fx.reg.basel]: {
+          ...full,
+          math: 0,
+          life: 2,
+          religion: 2,
+          sports: 0,
+          reading: 1,
+          grammar: 1,
+          text: 1,
+          lecture: 1,
+          grammaire: 1,
+          expression: 1,
+        },
+        [fx.reg.carla]: { ...full, text: null }, // missing component -> incomplete
+        [fx.reg.dina]: zeros, // saved zeros are grades -> failed, not incomplete
+      });
+      // Elie: direct parent grades only plus standalones.
+      await sheet(fx, {
+        courseId: fx.c.arabic.id,
+        maxGrade: 60,
+        scores: { [fx.reg.elie]: 50 },
+      });
+      await sheet(fx, {
+        courseId: fx.c.french.id,
+        maxGrade: 60,
+        scores: { [fx.reg.elie]: 51 },
+      });
+      for (const key of ['math', 'life', 'religion', 'sports'] as const) {
+        await sheet(fx, {
+          courseId: fx.c[key].id,
+          maxGrade: maxOf(key),
+          scores: { [fx.reg.elie]: full[key] },
+        });
+      }
+
+      const spy = jest.spyOn(prisma.gradeDetail, 'findMany');
+      const result = await report();
+      expect(spy).toHaveBeenCalledTimes(1); // one batched query, no per-student fetch
+      spy.mockRestore();
+
+      const t = fx.types.term.id;
+      expect(result.selected).toMatchObject({
+        gradeTypeId: t,
+        periodGradeTypeId: t,
+      });
+      expect(result.coefficientsTotal).toBe(200);
+      expect(result.students).toHaveLength(6);
+
+      for (const student of result.students) {
+        const card = await dashboard.getGradeCard(fx.schoolUser, {
+          registrationId: student.registrationId,
+        });
+        const type = card.gradeTypes.find((row) => row.gradeTypeId === t)!;
+        expect(student.marksSum).toBe(type.marksSum);
+        expect(student.scaledAverage).toBe(type.scaledAverage);
+        expect(student.displayAverage).toBe(type.displayAverage);
+        for (const course of card.courses) {
+          expect(student.cells[String(course.courseId)].score).toBe(
+            card.cells[`${course.courseId}-${t}`]?.score ?? null,
+          );
+        }
+      }
+
+      const by = (id: number) =>
+        result.students.find((s) => s.registrationId === id)!;
+      expect(by(fx.reg.amal)).toMatchObject({
+        marksSum: 152,
+        scaledAverage: 15.2,
+        result: 'passed',
+        rank: 2,
+      });
+      expect(by(fx.reg.amal).cells[String(fx.c.arabic.id)]).toMatchObject({
+        score: 47,
+        calculated: true,
+      });
+      expect(by(fx.reg.amal).cells[String(fx.c.french.id)]).toMatchObject({
+        score: 51,
+        calculated: true,
+      });
+      expect(by(fx.reg.fadi)).toMatchObject({ result: 'passed', rank: 2 }); // equal average, equal rank
+      expect(by(fx.reg.elie)).toMatchObject({
+        marksSum: 155,
+        result: 'passed',
+        rank: 1,
+      });
+      expect(by(fx.reg.elie).cells[String(fx.c.arabic.id)]).toMatchObject({
+        score: 50,
+        calculated: false,
+      });
+      expect(by(fx.reg.basel).result).toBe('failed');
+      expect(by(fx.reg.dina)).toMatchObject({
+        marksSum: 0,
+        scaledAverage: 0,
+        result: 'failed',
+        rank: 5,
+      });
+      expect(by(fx.reg.dina).cells[String(fx.c.reading.id)].score).toBe(0);
+      expect(by(fx.reg.carla)).toMatchObject({
+        result: 'incomplete',
+        rank: null,
+        scaledAverage: null,
+      });
+      expect(by(fx.reg.carla).cells[String(fx.c.arabic.id)]).toMatchObject({
+        score: null,
+        incomplete: true,
+      });
+      expect(by(fx.reg.basel).rank).toBe(4);
+      expect(result.summary).toEqual({
+        totalStudents: 6,
+        passed: 3,
+        failed: 2,
+        incomplete: 1,
+        passRate: 60,
+      });
+      // Components are listed and parents flagged; no hierarchy is invented.
+      const arabic = result.courses.find((c) => c.courseId === fx.c.arabic.id)!;
+      expect(arabic.isParent).toBe(true);
+      expect(
+        result.courses.filter(
+          (c) => c.parentClassCourseId === arabic.classCourseId,
+        ),
+      ).toHaveLength(3);
+    });
+
+    it('builds term tabs and per-term assessment choices from the grade form', async () => {
+      const calc = await prisma.gradeFormDetail.create({
+        data: {
+          gradeFormId: fx.form.id,
+          gradeTypeId: fx.types.calc.id,
+          position: 5,
+        },
+      });
+      for (const source of [fx.types.quiz.id, fx.types.exam.id]) {
+        await prisma.gradeFormDetail.create({
+          data: { gradeFormId: fx.form.id, gradeTypeId: source, position: 3 },
+        });
+        await prisma.gradeFormPercentage.create({
+          data: {
+            gradeFormatDetailId: calc.id,
+            sourceGradeTypeId: source,
+            percentage: 50,
+          },
+        });
+      }
+      const result = await report();
+      expect(result.periods.map((p) => p.gradeTypeId)).toEqual([
+        fx.types.term.id,
+        fx.types.calc.id,
+      ]);
+      expect(result.periods[1].isCalculated).toBe(true);
+      expect(result.periods[1].assessments.map((a) => a.gradeTypeId)).toEqual([
+        fx.types.calc.id,
+        fx.types.quiz.id,
+        fx.types.exam.id,
+      ]);
+      const quiz = await report({ gradeTypeId: fx.types.quiz.id });
+      expect(quiz.selected).toMatchObject({
+        gradeTypeId: fx.types.quiz.id,
+        periodGradeTypeId: fx.types.calc.id,
+      });
+      // A hidden or foreign assessment cannot be requested.
+      await expect(report({ gradeTypeId: fx.types.direct.id })).rejects.toThrow(
+        'not a visible column',
+      );
+    });
+
+    it('returns an empty report for a section without students and isolates schools', async () => {
+      const titleRow = await prisma.sectionTitle.create({
+        data: { schoolId: fx.schoolId, title: 'B' },
+      });
+      const emptySection = await prisma.section.create({
+        data: {
+          schoolId: fx.schoolId,
+          classId: fx.classId,
+          sectionTitleId: titleRow.id,
+          yearId: fx.yearId,
+        },
+      });
+      const empty = await report({ sectionId: emptySection.id });
+      expect(empty.students).toEqual([]);
+      expect(empty.courses.length).toBeGreaterThan(0);
+      expect(empty.summary).toEqual({
+        totalStudents: 0,
+        passed: 0,
+        failed: 0,
+        incomplete: 0,
+        passRate: null,
+      });
+
+      await expect(
+        dashboard.getClassGradeReport(
+          { ...fx.schoolUser, schoolId: fx.otherSchoolId },
+          { classId: fx.classId, sectionId: fx.sectionId },
+        ),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      await expect(
+        dashboard.getClassGradeReport(fx.schoolUser, {
+          classId: fx.classId + 999,
+          sectionId: fx.sectionId,
+        }),
+      ).rejects.toThrow('does not belong to the selected class');
+      // Read-only: no grade rows were created or changed by reporting.
+      expect(await prisma.grade.count()).toBe(0);
+    });
+  });
+
   describe('ClassCourse management rules', () => {
     const update = (id: number, dto: Record<string, unknown>) =>
       courses.updateClassCourse(fx.schoolUser, id, dto);

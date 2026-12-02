@@ -21,6 +21,14 @@ import {
   DashboardGradeCardCellDto,
 } from './dto/dashboard-grade-card-response.dto';
 import { SaveDashboardGradeByCourseDto } from './dto/save-dashboard-grade-by-course.dto';
+import {
+  ClassGradeReportCellDto,
+  ClassGradeReportCourseDto,
+  ClassGradeReportResult,
+  ClassGradeReportStudentDto,
+  DashboardClassGradeReportQueryDto,
+  DashboardClassGradeReportResponseDto,
+} from './dto/dashboard-class-grade-report.dto';
 import { SaveDashboardGradeTypeDto } from './dto/save-dashboard-grade-type.dto';
 import { DashboardGradeTypeListItemDto } from './dto/dashboard-grade-types-list-response.dto';
 import { studentNameFromRow } from './student-name';
@@ -44,6 +52,38 @@ export type DashboardGradeCardOptions = {
   hideGrades?: boolean;
   /** Internal-only diagnostics. External callers (parents/students) must pass false. */
   includeConflictWarnings?: boolean;
+};
+
+type GradeCardContext = Awaited<
+  ReturnType<DashboardGradesService['loadGradeCardContext']>
+>;
+
+/** Registration fields the grade card prints. */
+type GradeCardRegistration = {
+  id: number;
+  student: {
+    id: number;
+    person: { firstName: string; middleName: string; lastName: string };
+    parent?: { person: { firstName: string; lastName: string } } | null;
+  };
+  section: {
+    id: number;
+    classId: number;
+    yearId: number;
+    class: { className: string };
+    sectionTitle: { title: string };
+    year: { id: number; title: string };
+  };
+};
+
+type GradeCardDetailRow = {
+  grade: Prisma.Decimal | null;
+  comment: string | null;
+  gradeSheet: {
+    courseId: number;
+    gradeTypeId: number;
+    maxGrade: Prisma.Decimal;
+  };
 };
 
 const DASHBOARD_CREATOR_PERSON_ID = 1;
@@ -316,6 +356,87 @@ export class DashboardGradesService {
       );
     }
 
+    const context = await this.loadGradeCardContext(schoolId, section);
+    const { courseIds, gradeTypeIds, childrenByParent } = context;
+
+    const gradeDetails =
+      courseIds.length > 0 && !query.hideGrades
+        ? await this.prisma.gradeDetail.findMany({
+            where: {
+              registrationId: registration.id,
+              gradeSheet: {
+                schoolId,
+                sectionId: section.id,
+                courseId: { in: courseIds },
+                ...(query.publishedOnly ? { publishDate: { not: null, lte: new Date() } } : {}),
+                ...(gradeTypeIds.length > 0
+                  ? { gradeTypeId: { in: gradeTypeIds } }
+                  : {}),
+              },
+            },
+            select: {
+              grade: true,
+              comment: true,
+              gradeSheet: {
+                select: {
+                  courseId: true,
+                  gradeTypeId: true,
+                  maxGrade: true,
+                },
+              },
+            },
+          })
+        : [];
+
+    // External cards only load published rows. Detect a direct parent grade
+    // even when it is still unpublished so component totals do not leak while
+    // the authoritative parent grade is hidden.
+    const hiddenDirectParentKeys = new Set<string>();
+    if (query.publishedOnly && !query.hideGrades && childrenByParent.size > 0) {
+      const parentCourseIds = [...childrenByParent.keys()];
+      const hiddenParentGrades = await this.prisma.gradeDetail.findMany({
+        where: {
+          registrationId: registration.id,
+          grade: { not: null },
+          gradeSheet: {
+            schoolId,
+            sectionId: section.id,
+            courseId: { in: parentCourseIds },
+            ...(gradeTypeIds.length > 0
+              ? { gradeTypeId: { in: gradeTypeIds } }
+              : {}),
+          },
+        },
+        select: {
+          gradeSheet: { select: { courseId: true, gradeTypeId: true } },
+        },
+      });
+      for (const row of hiddenParentGrades) {
+        hiddenDirectParentKeys.add(
+          `${row.gradeSheet.courseId}-${row.gradeSheet.gradeTypeId}`,
+        );
+      }
+    }
+
+    return this.buildGradeCard(
+      context,
+      registration,
+      gradeDetails,
+      hiddenDirectParentKeys,
+      query,
+    ).card;
+  }
+
+  /**
+   * Loads everything a grade card needs that is shared by every student of a
+   * class/section: grade form, ordered class courses, form details and
+   * expressions, and the parent/component hierarchy. Used by the individual
+   * card and by the class report so both run the same calculation.
+   */
+  private async loadGradeCardContext(
+    schoolId: number,
+    section: { id: number; classId: number; yearId: number },
+  ) {
     const [gradeFormRow, classCourses] = await Promise.all([
       this.prisma.gradeForm.findFirst({
         where: {
@@ -407,35 +528,6 @@ export class DashboardGradesService {
       ),
     );
 
-    const gradeDetails =
-      courseIds.length > 0 && !query.hideGrades
-        ? await this.prisma.gradeDetail.findMany({
-            where: {
-              registrationId: registration.id,
-              gradeSheet: {
-                schoolId,
-                sectionId: section.id,
-                courseId: { in: courseIds },
-                ...(query.publishedOnly ? { publishDate: { not: null, lte: new Date() } } : {}),
-                ...(gradeTypeIds.length > 0
-                  ? { gradeTypeId: { in: gradeTypeIds } }
-                  : {}),
-              },
-            },
-            select: {
-              grade: true,
-              comment: true,
-              gradeSheet: {
-                select: {
-                  courseId: true,
-                  gradeTypeId: true,
-                  maxGrade: true,
-                },
-              },
-            },
-          })
-        : [];
-
     // Parent course id -> component course ids. Only components whose parent
     // ClassCourse is active on this card are rolled up; a component whose
     // parent is inactive keeps its standalone behaviour.
@@ -473,6 +565,27 @@ export class DashboardGradesService {
       }
     }
 
+    return {
+      gradeFormRow, classCourses, allFormDetails, gradeFormDetails, courseIds, abstractRecipes, calculatedTypeIds, gradeTypeIds, childrenByParent, childCourseIds, coefficientByCourseId, allocationIncompleteParentIds,
+    };
+  }
+
+  /**
+   * Pure grade-card calculation from already-loaded data (no I/O). The single
+   * source of truth for card cells, parent subtotals, summaries and results.
+   */
+  private buildGradeCard(
+    context: GradeCardContext,
+    registration: GradeCardRegistration,
+    gradeDetails: GradeCardDetailRow[],
+    hiddenDirectParentKeys: Set<string>,
+    query: DashboardGradeCardOptions,
+  ): { card: DashboardGradeCardResponseDto; incompleteParentKeys: Set<string> } {
+    const {
+      gradeFormRow, classCourses, allFormDetails, gradeFormDetails, courseIds, abstractRecipes, calculatedTypeIds, gradeTypeIds, childrenByParent, childCourseIds, coefficientByCourseId, allocationIncompleteParentIds,
+    } = context;
+    const { section } = registration;
+
     const allowedCourseIds = new Set(courseIds);
     const allowedGradeTypeIds = new Set(gradeTypeIds);
 
@@ -499,36 +612,6 @@ export class DashboardGradesService {
         comment: detail.comment ?? null,
         display: null,
       };
-    }
-
-    // External cards only load published rows. Detect a direct parent grade
-    // even when it is still unpublished so component totals do not leak while
-    // the authoritative parent grade is hidden.
-    const hiddenDirectParentKeys = new Set<string>();
-    if (query.publishedOnly && !query.hideGrades && childrenByParent.size > 0) {
-      const parentCourseIds = [...childrenByParent.keys()];
-      const hiddenParentGrades = await this.prisma.gradeDetail.findMany({
-        where: {
-          registrationId: registration.id,
-          grade: { not: null },
-          gradeSheet: {
-            schoolId,
-            sectionId: section.id,
-            courseId: { in: parentCourseIds },
-            ...(gradeTypeIds.length > 0
-              ? { gradeTypeId: { in: gradeTypeIds } }
-              : {}),
-          },
-        },
-        select: {
-          gradeSheet: { select: { courseId: true, gradeTypeId: true } },
-        },
-      });
-      for (const row of hiddenParentGrades) {
-        hiddenDirectParentKeys.add(
-          `${row.gradeSheet.courseId}-${row.gradeSheet.gradeTypeId}`,
-        );
-      }
     }
 
     // A parent total is only meaningful when every component has a saved
@@ -761,7 +844,7 @@ export class DashboardGradesService {
       };
     });
 
-    return {
+    const card: DashboardGradeCardResponseDto = {
       gradesAvailable: !query.hideGrades,
       conflictWarnings:
         query.includeConflictWarnings === false || query.hideGrades
@@ -793,6 +876,310 @@ export class DashboardGradesService {
       gradeTypes,
       cells,
       coefficientsTotal: query.hideGrades ? 0 : coefficientsTotal,
+    };
+    return { card, incompleteParentKeys };
+  }
+
+  /**
+   * Internal class-wide report for one assessment of a class/section.
+   *
+   * Loads the shared grade-card context once, every active registration once
+   * and all their grade details in a single query, then runs the same
+   * buildGradeCard calculation used by the individual card for each student,
+   * so both always agree. Read-only; School Admin only (internal view, no
+   * publication filtering).
+   */
+  async getClassGradeReport(
+    user: AuthenticatedSchool,
+    query: DashboardClassGradeReportQueryDto,
+  ): Promise<DashboardClassGradeReportResponseDto> {
+    const schoolId = user.schoolId;
+    const section = await this.prisma.section.findFirst({
+      where: { id: query.sectionId, schoolId },
+      select: {
+        id: true,
+        classId: true,
+        yearId: true,
+        class: { select: { className: true } },
+        sectionTitle: { select: { title: true } },
+        year: { select: { id: true, title: true } },
+        school: { select: { id: true, name: true, logo: true } },
+      },
+    });
+    if (!section) {
+      throw new NotFoundException('Section not found');
+    }
+    if (section.classId !== query.classId) {
+      throw new BadRequestException('Section does not belong to the selected class');
+    }
+    if (query.yearId !== undefined && section.yearId !== query.yearId) {
+      throw new BadRequestException('Section does not belong to the selected year');
+    }
+
+    const context = await this.loadGradeCardContext(schoolId, section);
+    const { gradeFormRow, gradeFormDetails, allFormDetails, courseIds, gradeTypeIds } =
+      context;
+
+    // Periods come from the grade form itself: an expression column is a
+    // period whose assessments are its visible sources; a plain column that is
+    // not a source of another column is a period on its own.
+    const visible = gradeFormDetails;
+    const visibleTypeIds = new Set(visible.map((item) => item.gradeTypeId));
+    const titleOf = (gradeTypeId: number) =>
+      visible.find((item) => item.gradeTypeId === gradeTypeId)?.gradeType.title ?? '';
+    const sourcesOf = (gradeTypeId: number) => {
+      const detail = allFormDetails.find((item) => item.gradeTypeId === gradeTypeId);
+      if (!detail || !detail.gradeType.isAbstract) {
+        return [];
+      }
+      return [
+        ...new Set(
+          detail.percentages
+            .map((row) => row.sourceGradeTypeId)
+            .filter((id): id is number => id != null && visibleTypeIds.has(id)),
+        ),
+      ].sort(
+        (a, b) =>
+          visible.findIndex((item) => item.gradeTypeId === a) -
+          visible.findIndex((item) => item.gradeTypeId === b),
+      );
+    };
+    const usedAsSource = new Set(visible.flatMap((item) => sourcesOf(item.gradeTypeId)));
+    const periods = visible
+      .filter(
+        (item) => sourcesOf(item.gradeTypeId).length > 0 || !usedAsSource.has(item.gradeTypeId),
+      )
+      .map((item) => {
+        const isCalculated = sourcesOf(item.gradeTypeId).length > 0;
+        return {
+          gradeTypeId: item.gradeTypeId,
+          title: item.gradeType.title,
+          isCalculated,
+          assessments: [
+            { gradeTypeId: item.gradeTypeId, title: item.gradeType.title, isCalculated },
+            ...sourcesOf(item.gradeTypeId).map((id) => ({
+              gradeTypeId: id,
+              title: titleOf(id),
+              isCalculated: sourcesOf(id).length > 0,
+            })),
+          ],
+        };
+      });
+
+    if (query.gradeTypeId !== undefined && !visibleTypeIds.has(query.gradeTypeId)) {
+      throw new BadRequestException(
+        'The selected assessment is not a visible column of this class grade form',
+      );
+    }
+    const selectedTypeId = query.gradeTypeId ?? periods[0]?.gradeTypeId ?? null;
+    const selectedPeriod =
+      selectedTypeId == null
+        ? null
+        : (periods.find((period) =>
+            period.assessments.some((item) => item.gradeTypeId === selectedTypeId),
+          ) ?? null);
+
+    const registrations = await this.prisma.registration.findMany({
+      where: { sectionId: section.id, schoolId, status: true },
+      select: {
+        id: true,
+        student: {
+          select: {
+            id: true,
+            person: { select: { firstName: true, middleName: true, lastName: true } },
+            parent: { select: { person: { select: { firstName: true, lastName: true } } } },
+          },
+        },
+      },
+      orderBy: [
+        { student: { person: { firstName: 'asc' } } },
+        { student: { parent: { person: { firstName: 'asc' } } } },
+        { id: 'asc' },
+      ],
+    });
+
+    const details =
+      registrations.length > 0 && courseIds.length > 0 && selectedTypeId != null
+        ? await this.prisma.gradeDetail.findMany({
+            where: {
+              registrationId: { in: registrations.map((row) => row.id) },
+              gradeSheet: {
+                schoolId,
+                sectionId: section.id,
+                courseId: { in: courseIds },
+                ...(gradeTypeIds.length > 0 ? { gradeTypeId: { in: gradeTypeIds } } : {}),
+              },
+            },
+            select: {
+              registrationId: true,
+              grade: true,
+              comment: true,
+              gradeSheet: { select: { courseId: true, gradeTypeId: true, maxGrade: true } },
+            },
+          })
+        : [];
+    const detailsByRegistration = new Map<number, GradeCardDetailRow[]>();
+    for (const row of details) {
+      const list = detailsByRegistration.get(row.registrationId) ?? [];
+      list.push(row);
+      detailsByRegistration.set(row.registrationId, list);
+    }
+
+    const sectionForCard = {
+      id: section.id,
+      classId: section.classId,
+      yearId: section.yearId,
+      class: section.class,
+      sectionTitle: section.sectionTitle,
+      year: section.year,
+    };
+    let coursesView: ClassGradeReportCourseDto[] = [];
+    let coefficientsTotal = 0;
+    const students: ClassGradeReportStudentDto[] = registrations.map((registration) => {
+      const { card, incompleteParentKeys } = this.buildGradeCard(
+        context,
+        { id: registration.id, student: registration.student, section: sectionForCard },
+        detailsByRegistration.get(registration.id) ?? [],
+        new Set<string>(),
+        {},
+      );
+      if (coursesView.length === 0) {
+        coefficientsTotal = card.coefficientsTotal;
+        coursesView = card.courses.map((course) => ({
+          classCourseId: course.classCourseId,
+          courseId: course.courseId,
+          courseTitle: course.courseTitle,
+          coefficient: course.coefficient,
+          parentClassCourseId: course.parentClassCourseId,
+          isParent: card.courses.some(
+            (other) => other.parentClassCourseId === course.classCourseId,
+          ),
+          componentAllocationIncomplete: course.componentAllocationIncomplete,
+        }));
+      }
+      const summary =
+        selectedTypeId == null
+          ? undefined
+          : card.gradeTypes.find((type) => type.gradeTypeId === selectedTypeId);
+      const cells: Record<string, ClassGradeReportCellDto> = {};
+      if (selectedTypeId != null) {
+        for (const course of card.courses) {
+          const key = `${course.courseId}-${selectedTypeId}`;
+          const cell = card.cells[key];
+          cells[String(course.courseId)] = {
+            score: cell?.score ?? null,
+            maxGrade: cell?.maxGrade ?? null,
+            display: cell?.display ?? null,
+            calculated: cell?.calculated === true,
+            incomplete: incompleteParentKeys.has(key),
+          };
+        }
+      }
+      const result: ClassGradeReportResult =
+        summary?.passed == null || summary.scaledAverage == null
+          ? 'incomplete'
+          : summary.passed
+            ? 'passed'
+            : 'failed';
+      return {
+        registrationId: registration.id,
+        studentId: registration.student.id,
+        studentName: card.student.studentName,
+        cells,
+        marksSum: summary?.marksSum ?? null,
+        scaledAverage: summary?.scaledAverage ?? null,
+        displayAverage: summary?.displayAverage ?? null,
+        result,
+        appreciation:
+          Number(gradeFormRow?.gradeFormatId ?? 1) === 2
+            ? (summary?.displayAverage ?? null)
+            : null,
+        rank: null,
+        hasHierarchyConflict: card.conflictWarnings.length > 0,
+      };
+    });
+
+    if (students.length === 0) {
+      const empty = this.buildGradeCard(
+        context,
+        {
+          id: 0,
+          student: { id: 0, person: { firstName: '', middleName: '', lastName: '' } },
+          section: sectionForCard,
+        },
+        [],
+        new Set<string>(),
+        {},
+      ).card;
+      coefficientsTotal = empty.coefficientsTotal;
+      coursesView = empty.courses.map((course) => ({
+        classCourseId: course.classCourseId,
+        courseId: course.courseId,
+        courseTitle: course.courseTitle,
+        coefficient: course.coefficient,
+        parentClassCourseId: course.parentClassCourseId,
+        isParent: empty.courses.some(
+          (other) => other.parentClassCourseId === course.classCourseId,
+        ),
+        componentAllocationIncomplete: course.componentAllocationIncomplete,
+      }));
+    }
+
+    // Competition ranking ("1, 2, 2, 4") by average, complete results only.
+    const ranked = students
+      .filter((student) => student.result !== 'incomplete' && student.scaledAverage != null)
+      .sort((a, b) => b.scaledAverage! - a.scaledAverage!);
+    ranked.forEach((student, index) => {
+      const previous = ranked[index - 1];
+      student.rank =
+        previous && previous.scaledAverage === student.scaledAverage
+          ? previous.rank
+          : index + 1;
+    });
+
+    const passed = students.filter((student) => student.result === 'passed').length;
+    const failed = students.filter((student) => student.result === 'failed').length;
+    const complete = passed + failed;
+
+    return {
+      school: {
+        id: section.school.id,
+        name: section.school.name,
+        logo: section.school.logo ?? null,
+      },
+      year: { id: section.year.id, title: section.year.title },
+      class: { id: section.classId, name: section.class.className },
+      section: { id: section.id, title: section.sectionTitle.title },
+      gradeForm: gradeFormRow
+        ? {
+            id: gradeFormRow.id,
+            title: gradeFormRow.title,
+            direction: gradeFormRow.direction,
+            gradeFormatId: Number(gradeFormRow.gradeFormatId ?? 1),
+            average: Number(gradeFormRow.average),
+            minimum: Number(gradeFormRow.minimum),
+          }
+        : null,
+      periods,
+      selected:
+        selectedTypeId == null || !selectedPeriod
+          ? null
+          : {
+              gradeTypeId: selectedTypeId,
+              title: titleOf(selectedTypeId),
+              periodGradeTypeId: selectedPeriod.gradeTypeId,
+              periodTitle: selectedPeriod.title,
+            },
+      courses: coursesView,
+      coefficientsTotal,
+      students,
+      summary: {
+        totalStudents: students.length,
+        passed,
+        failed,
+        incomplete: students.length - complete,
+        passRate: complete === 0 ? null : Math.round((passed / complete) * 1000) / 10,
+      },
     };
   }
 

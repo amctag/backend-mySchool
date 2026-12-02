@@ -28,6 +28,10 @@ import {
   DashboardGradesByCourseResponseDto,
 } from './dto/dashboard-grades-by-course-response.dto';
 import { DashboardGradeTypesListResponseDto } from './dto/dashboard-grade-types-list-response.dto';
+import {
+  DashboardClassGradeReportQueryDto,
+  DashboardClassGradeReportResponseDto,
+} from './dto/dashboard-class-grade-report.dto';
 import { DashboardGradeCardQueryDto } from './dto/dashboard-grade-card-query.dto';
 import { DashboardGradeCardResponseDto } from './dto/dashboard-grade-card-response.dto';
 import { SaveDashboardGradeByCourseDto } from './dto/save-dashboard-grade-by-course.dto';
@@ -91,6 +95,21 @@ export class DashboardGradesController {
     @Query() query: DashboardGradeCardQueryDto,
   ): Promise<DashboardGradeCardResponseDto> {
     return this.dashboardGradesService.getGradeCard(request.user, query);
+  }
+
+  @Get('class-report')
+  @ApiOperation({
+    summary:
+      'Internal class-wide grade report for one assessment (students × courses), calculated by the grade-card service',
+  })
+  @ApiOkResponse({ type: DashboardClassGradeReportResponseDto })
+  @ApiUnauthorizedResponse()
+  @ApiForbiddenResponse()
+  getClassGradeReport(
+    @Req() request: Request & { user: AuthenticatedSchool },
+    @Query() query: DashboardClassGradeReportQueryDto,
+  ): Promise<DashboardClassGradeReportResponseDto> {
+    return this.dashboardGradesService.getClassGradeReport(request.user, query);
   }
 
   @Get('by-course')
