@@ -196,6 +196,13 @@ export class DashboardGradeCardCellDto {
     description: 'score formatted by grade_form.gradeFormatId (numeric or letter)',
   })
   display?: string | null;
+
+  @ApiPropertyOptional({
+    example: true,
+    description:
+      'True when this parent-course value was calculated from its component grades (or from such values through an assessment expression). Absent for directly entered grades.',
+  })
+  calculated?: boolean;
 }
 
 export class DashboardGradeCardResponseDto {

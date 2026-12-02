@@ -593,6 +593,7 @@ export class DashboardGradesService {
           maxGrade: maxGrade > 0 ? Math.round(maxGrade * 100) / 100 : null,
           comment: existing?.comment ?? null,
           display: null,
+          calculated: true,
         };
       }
     }
@@ -620,6 +621,23 @@ export class DashboardGradesService {
             delete cells[key];
             propagated = true;
           }
+        }
+      }
+    }
+    // A parent expression fed by component-calculated values is itself a
+    // calculated subtotal (never shown as a directly entered grade).
+    for (const parentCourseId of childrenByParent.keys()) {
+      for (const recipe of abstractRecipes) {
+        const cell = cells[`${parentCourseId}-${recipe.gradeTypeId}`];
+        if (
+          cell &&
+          recipe.sources.some(
+            (source) =>
+              cells[`${parentCourseId}-${source.sourceGradeTypeId}`]
+                ?.calculated === true,
+          )
+        ) {
+          cell.calculated = true;
         }
       }
     }

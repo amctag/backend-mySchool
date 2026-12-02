@@ -1197,6 +1197,25 @@ describeIntegration('ClassCourse hierarchy services (PostgreSQL)', () => {
       expect(
         result.courses.every((row) => !row.componentAllocationIncomplete),
       ).toBe(true);
+      // Calculated subtotals are flagged; components and standalones are not.
+      expect(result.cells[`${fx.c.arabic.id}-${t}`]?.calculated).toBe(true);
+      expect(result.cells[`${fx.c.french.id}-${t}`]?.calculated).toBe(true);
+      expect(
+        result.cells[`${fx.c.reading.id}-${t}`]?.calculated,
+      ).toBeUndefined();
+      expect(result.cells[`${fx.c.math.id}-${t}`]?.calculated).toBeUndefined();
+      // Other (standalone) subjects: 16 + 18 + 13 + 7 = 54 of 80.
+      const standalone = topLevel.filter(
+        (row) => ![fx.c.arabic.id, fx.c.french.id].includes(row.courseId),
+      );
+      expect(
+        standalone.reduce((sum, row) => sum + (row.marksSum ?? 0), 0),
+      ).toBe(54);
+      expect(standalone.reduce((sum, row) => sum + row.coefficient, 0)).toBe(
+        80,
+      );
+      // Result with the configured minimum of 10: 15.20 >= 10.
+      expect(term.passed).toBe(true);
       expect(result.courses.every((row) => !row.componentsIncomplete)).toBe(
         true,
       );
@@ -1274,6 +1293,33 @@ describeIntegration('ClassCourse hierarchy services (PostgreSQL)', () => {
       expect(result.conflictWarnings).toHaveLength(1);
     });
 
+    it('derives Result from the grade form minimum for different thresholds', async () => {
+      await seedMandatory();
+      const t = fx.types.term.id;
+      const passedWith = async (minimum: number) => {
+        await prisma.gradeForm.update({
+          where: { id: fx.form.id },
+          data: { minimum },
+        });
+        return (await card()).gradeTypes.find((row) => row.gradeTypeId === t)
+          ?.passed;
+      };
+      expect(await passedWith(10)).toBe(true);
+      expect(await passedWith(15)).toBe(true); // 15.20 >= 15
+      expect(await passedWith(16)).toBe(false); // 15.20 < 16
+      // Incomplete average: no Result is produced (null -> "Incomplete").
+      await prisma.grade.delete({
+        where: {
+          id: (
+            await prisma.grade.findFirstOrThrow({
+              where: { courseId: fx.c.text.id },
+            })
+          ).id,
+        },
+      });
+      expect(await passedWith(10)).toBeNull();
+    });
+
     it('accepts a direct parent grade alone without a warning', async () => {
       await sheet(fx, {
         courseId: fx.c.arabic.id,
@@ -1285,6 +1331,10 @@ describeIntegration('ClassCourse hierarchy services (PostgreSQL)', () => {
         50,
       );
       expect(result.conflictWarnings).toEqual([]);
+      // A directly entered parent grade is not labelled as a calculated sum.
+      expect(
+        result.cells[`${fx.c.arabic.id}-${fx.types.term.id}`]?.calculated,
+      ).toBeUndefined();
     });
 
     it('withholds incomplete parent totals and keeps saved zero valid', async () => {
