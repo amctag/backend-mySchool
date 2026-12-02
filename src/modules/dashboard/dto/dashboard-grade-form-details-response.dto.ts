@@ -58,14 +58,38 @@ export class DashboardGradeFormExpressionTypeOptionDto {
 
   @ApiProperty({
     example: false,
-    description: 'True when this type is already in the expression',
+    description: 'True when this type is already in the saved expression',
   })
   used!: boolean;
+
+  @ApiProperty({ example: 3, description: 'Position in the grade form' })
+  position!: number;
+
+  @ApiProperty({
+    example: false,
+    description:
+      'Calculated grade type (abstract, or has its own expression); allowed as a dependency unless circular',
+  })
+  isCalculated!: boolean;
+
+  @ApiProperty({
+    example: false,
+    description:
+      'True when this type already depends on the edited type, so using it would create a circular dependency',
+  })
+  circular!: boolean;
 }
 
 export class DashboardGradeFormExpressionTypesResponseDto {
-  @ApiProperty({ type: [DashboardGradeFormExpressionTypeOptionDto] })
+  @ApiProperty({
+    type: [DashboardGradeFormExpressionTypeOptionDto],
+    description:
+      'Every grade type of the grade form except the edited one, in form order (not paginated)',
+  })
   items!: DashboardGradeFormExpressionTypeOptionDto[];
+
+  @ApiProperty({ example: 20 })
+  total!: number;
 }
 
 export class DashboardGradeFormExpressionsResponseDto {

@@ -21,6 +21,11 @@ import { SaveDashboardGradeFormExpressionDto } from './dto/save-dashboard-grade-
 import { SaveDashboardGradeFormExpressionsDto } from './dto/save-dashboard-grade-form-expressions.dto';
 import { UpdateDashboardGradeFormClassesDto } from './dto/update-dashboard-grade-form-classes.dto';
 import { UpdateDashboardGradeFormDto } from './dto/update-dashboard-grade-form.dto';
+import {
+  buildExpressionEdges,
+  findCircularSource,
+  wouldCreateCycle,
+} from './grade-form-expression-graph';
 
 const gradeFormInclude = {
   year: { select: { id: true, title: true } },
@@ -344,54 +349,120 @@ export class DashboardGradeFormsService {
     };
   }
 
+  /**
+   * Every grade type of this grade form (all terms and assessments, including
+   * calculated ones) except the one being edited, in the form's order. No
+   * pagination: the list is scoped to one form. Each option says whether it
+   * is already in the expression and whether choosing it would create a
+   * circular dependency.
+   */
   async listGradeFormExpressionTypes(
     user: AuthenticatedSchool,
     gradeFormId: number,
     detailId: number,
-  ): Promise<{ items: Array<{ id: number; title: string; used: boolean }> }> {
+  ): Promise<{
+    items: Array<{
+      id: number;
+      title: string;
+      used: boolean;
+      position: number;
+      isCalculated: boolean;
+      circular: boolean;
+    }>;
+    total: number;
+  }> {
     const detail = await this.findGradeFormDetailForSchool(
       user.schoolId,
       gradeFormId,
       detailId,
     );
-
-    const used = await this.prisma.gradeFormPercentage.findMany({
-      where: {
-        gradeFormatDetailId: detailId,
-        status: true,
-        sourceGradeTypeId: { not: null },
-      },
-      select: { sourceGradeTypeId: true },
-    });
-    const usedIds = new Set(
-      used
-        .map((row) => row.sourceGradeTypeId)
-        .filter((id): id is number => id != null),
+    const { details, edges } = await this.loadExpressionGraph(gradeFormId);
+    const used = new Set(
+      details
+        .filter((row) => row.id === detailId)
+        .flatMap((row) => row.sources),
     );
 
-    const relatedDetails = await this.prisma.gradeFormDetail.findMany({
-      where: {
-        gradeFormId,
-        id: { not: detailId },
-        gradeTypeId: { not: detail.gradeTypeId },
-        gradeForm: { schoolId: user.schoolId },
+    const options = new Map<
+      number,
+      {
+        id: number;
+        title: string;
+        used: boolean;
+        position: number;
+        isCalculated: boolean;
+        circular: boolean;
+      }
+    >();
+    for (const row of details) {
+      if (row.id === detailId || row.gradeTypeId === detail.gradeTypeId) {
+        continue;
+      }
+      if (options.has(row.gradeTypeId)) {
+        continue;
+      }
+      options.set(row.gradeTypeId, {
+        id: row.gradeTypeId,
+        title: row.title,
+        used: used.has(row.gradeTypeId),
+        position: row.position,
+        isCalculated: row.isAbstract || row.sources.length > 0,
+        circular: wouldCreateCycle(detail.gradeTypeId, row.gradeTypeId, edges),
+      });
+    }
+    const items = [...options.values()];
+    return { items, total: items.length };
+  }
+
+  /** Form details in form order with their active expression sources. */
+  private async loadExpressionGraph(gradeFormId: number) {
+    const rows = await this.prisma.gradeFormDetail.findMany({
+      where: { gradeFormId },
+      select: {
+        id: true,
+        gradeTypeId: true,
+        position: true,
+        gradeType: { select: { title: true, isAbstract: true } },
+        percentages: {
+          where: { status: true, sourceGradeTypeId: { not: null } },
+          select: { sourceGradeTypeId: true },
+        },
       },
-      include: { gradeType: { select: { id: true, title: true } } },
       orderBy: [{ position: 'asc' }, { id: 'asc' }],
     });
+    const details = rows.map((row) => ({
+      id: row.id,
+      gradeTypeId: row.gradeTypeId,
+      position: row.position,
+      title: row.gradeType.title,
+      isAbstract: row.gradeType.isAbstract,
+      sources: row.percentages
+        .map((item) => item.sourceGradeTypeId)
+        .filter((id): id is number => id != null),
+    }));
+    return { details, edges: buildExpressionEdges(details) };
+  }
 
-    const unique = new Map<number, string>();
-    for (const row of relatedDetails) {
-      unique.set(row.gradeType.id, row.gradeType.title);
+  /** Rejects an expression that would make grade types depend on themselves. */
+  private async assertNoCircularExpression(
+    gradeFormId: number,
+    targetGradeTypeId: number,
+    sourceGradeTypeIds: number[],
+  ): Promise<void> {
+    const { details, edges } = await this.loadExpressionGraph(gradeFormId);
+    const circular = findCircularSource(
+      targetGradeTypeId,
+      sourceGradeTypeIds,
+      edges,
+    );
+    if (circular != null) {
+      const title =
+        details.find((row) => row.gradeTypeId === circular)?.title ??
+        `#${circular}`;
+      throw new BadRequestException(
+        `"${title}" already depends on this grade type, so it cannot be used in its expression (circular dependency)`,
+      );
     }
-
-    return {
-      items: [...unique.entries()].map(([id, title]) => ({
-        id,
-        title,
-        used: usedIds.has(id),
-      })),
-    };
   }
 
   async listGradeFormExpressions(
@@ -570,6 +641,12 @@ export class DashboardGradeFormsService {
       }
     }
 
+    await this.assertNoCircularExpression(
+      gradeFormId,
+      detail.gradeTypeId,
+      sourceIds,
+    );
+
     await this.prisma.$transaction(async (tx) => {
       await tx.gradeFormPercentage.deleteMany({
         where: { gradeFormatDetailId: detailId },
@@ -633,6 +710,21 @@ export class DashboardGradeFormsService {
         'This grade type is already in the expression',
       );
     }
+
+    const current = await this.prisma.gradeFormPercentage.findMany({
+      where: {
+        gradeFormatDetailId: detailId,
+        status: true,
+        sourceGradeTypeId: { not: null },
+      },
+      select: { sourceGradeTypeId: true },
+    });
+    await this.assertNoCircularExpression(gradeFormId, detail.gradeTypeId, [
+      ...current
+        .map((row) => row.sourceGradeTypeId)
+        .filter((id): id is number => id != null),
+      body.sourceGradeTypeId,
+    ]);
 
     const currentTotal = await this.sumExpressionPercentages(detailId);
     if (currentTotal + body.percentage > 100) {
