@@ -15,6 +15,7 @@ export const GRADE_CARD_LABEL_KEYS = [
   'academicYear',
   'exportDate',
   'courses',
+  'gradeType',
   'maxGrade',
   'totalGrades',
   'average',
@@ -71,6 +72,20 @@ export const GRADE_CARD_COLOR_KEYS = [
 export type GradeCardColorKey = (typeof GRADE_CARD_COLOR_KEYS)[number];
 
 export const GRADE_CARD_HEADER_ALIGNMENTS = ['split', 'center'] as const;
+
+/**
+ * Optional layout overrides for individual cards. 'form' (the default) keeps
+ * the class Grade Form's direction / table format; Grade Form records are
+ * never changed. The Class Grade Report keeps its student-per-row table.
+ */
+export const GRADE_CARD_DIRECTIONS = ['form', 'rtl', 'ltr'] as const;
+export type GradeCardDirection = (typeof GRADE_CARD_DIRECTIONS)[number];
+export const GRADE_CARD_ORIENTATIONS = [
+  'form',
+  'grade_on_top',
+  'course_on_top',
+] as const;
+export type GradeCardOrientation = (typeof GRADE_CARD_ORIENTATIONS)[number];
 export type GradeCardHeaderAlignment =
   (typeof GRADE_CARD_HEADER_ALIGNMENTS)[number];
 
@@ -106,6 +121,8 @@ export type GradeCardAppearance = Record<GradeCardColorKey, string | null> & {
   fontScale: number;
   logoSize: number;
   headerAlignment: GradeCardHeaderAlignment;
+  direction: GradeCardDirection;
+  tableOrientation: GradeCardOrientation;
 };
 
 export type GradeCardHeader = {
@@ -149,6 +166,7 @@ export const SUGGESTED_ARABIC_LABELS: GradeCardLabels & { cardTitle: string } =
     academicYear: 'السنة الدراسية',
     exportDate: 'التاريخ',
     courses: 'المواد',
+    gradeType: 'نوع العلامة',
     maxGrade: 'العلامة القصوى',
     totalGrades: 'المجموع',
     average: 'المعدل',
@@ -184,8 +202,8 @@ export const DEFAULT_GRADE_CARD_VISIBILITY: GradeCardVisibility = {
   result: true,
   notice: false,
   absenceDays: false,
-  schoolSignature: false,
-  parentSignature: false,
+  schoolSignature: true,
+  parentSignature: true,
   signatureBoxes: true,
 };
 
@@ -209,6 +227,8 @@ export const DEFAULT_GRADE_CARD_APPEARANCE: GradeCardAppearance = {
   fontScale: GRADE_CARD_FONT_SCALE.default,
   logoSize: GRADE_CARD_LOGO_SIZE.default,
   headerAlignment: 'split',
+  direction: 'form',
+  tableOrientation: 'form',
 };
 
 export type SchoolProfileForCard = {
@@ -314,7 +334,21 @@ export function normalizeAppearance(value: unknown): GradeCardAppearance {
     fontScale: clampInt(raw.fontScale, GRADE_CARD_FONT_SCALE),
     logoSize: clampInt(raw.logoSize, GRADE_CARD_LOGO_SIZE),
     headerAlignment: alignment,
+    direction: oneOf(raw.direction, GRADE_CARD_DIRECTIONS, 'form'),
+    tableOrientation: oneOf(
+      raw.tableOrientation,
+      GRADE_CARD_ORIENTATIONS,
+      'form',
+    ),
   };
+}
+
+function oneOf<T extends string>(
+  value: unknown,
+  allowed: readonly T[],
+  fallback: T,
+): T {
+  return allowed.includes(value as T) ? (value as T) : fallback;
 }
 
 /** Only absolute http(s) image URLs reach an <img src>. */

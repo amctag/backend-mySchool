@@ -16,7 +16,9 @@ import {
 } from 'class-validator';
 import {
   GRADE_CARD_FONT_SCALE,
+  GRADE_CARD_DIRECTIONS,
   GRADE_CARD_HEADER_ALIGNMENTS,
+  GRADE_CARD_ORIENTATIONS,
   GRADE_CARD_LABEL_MAX,
   GRADE_CARD_LOGO_SIZE,
   GRADE_CARD_TEXT_LIMITS,
@@ -24,7 +26,9 @@ import {
   SAFE_TEXT_PATTERN,
   type GradeCardAppearance,
   type GradeCardHeader,
+  type GradeCardDirection,
   type GradeCardHeaderAlignment,
+  type GradeCardOrientation,
   type GradeCardLabels,
   type GradeCardPresentation,
   type GradeCardVisibility,
@@ -97,6 +101,8 @@ export class GradeCardLabelsDto implements Partial<GradeCardLabels> {
   @Label() academicYear?: string;
   @Label() exportDate?: string;
   @Label() courses?: string;
+  /** Corner heading of the courses-as-columns table. */
+  @Label() gradeType?: string;
   @Label() maxGrade?: string;
   @Label() totalGrades?: string;
   @Label() average?: string;
@@ -173,6 +179,26 @@ export class GradeCardAppearanceDto implements Partial<GradeCardAppearance> {
   @IsOptional()
   @IsIn(GRADE_CARD_HEADER_ALIGNMENTS)
   headerAlignment?: GradeCardHeaderAlignment;
+
+  @ApiPropertyOptional({
+    enum: GRADE_CARD_DIRECTIONS,
+    default: 'form',
+    description:
+      'Card direction: form = use the Grade Form, rtl = Arabic, ltr = French/English',
+  })
+  @IsOptional()
+  @IsIn(GRADE_CARD_DIRECTIONS)
+  direction?: GradeCardDirection;
+
+  @ApiPropertyOptional({
+    enum: GRADE_CARD_ORIENTATIONS,
+    default: 'form',
+    description:
+      'Individual card table: form = use the Grade Form, grade_on_top = courses as rows, course_on_top = courses as columns',
+  })
+  @IsOptional()
+  @IsIn(GRADE_CARD_ORIENTATIONS)
+  tableOrientation?: GradeCardOrientation;
 }
 
 /**

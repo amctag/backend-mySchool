@@ -891,4 +891,110 @@ describeIntegration('Grade card settings (PostgreSQL)', () => {
     // An unsafe Grade Form background never reaches the client.
     expect(old.gradeForm?.gradeBackground).toBeNull();
   });
+
+  it('saves layout overrides and labels, restores them on reload, and keeps the Grade Form otherwise', async () => {
+    // No override: defaults are "form", signatures shown.
+    const initial = await settings.getSettings(fx.user, fx.yearId);
+    expect(initial.settings.appearance).toMatchObject({
+      direction: 'form',
+      tableOrientation: 'form',
+    });
+    expect(initial.settings.visibility).toMatchObject({
+      parentSignature: true,
+      schoolSignature: true,
+      signatureBoxes: true,
+    });
+
+    await settings.updateSettings(
+      fx.user,
+      fx.yearId,
+      fullSettings({
+        labels: {
+          studentName: 'اسم الطالب',
+          classSection: 'الصف والشعبة',
+          courses: 'المواد',
+          parentSignature: 'إمضاء الأهل',
+          schoolSignature: 'إمضاء المدرسة',
+        },
+        appearance: { direction: 'ltr', tableOrientation: 'course_on_top' },
+        visibility: { schoolSignature: false },
+      }),
+    );
+    // "Reload": a fresh read returns exactly what was saved.
+    const reloaded = await settings.getSettings(fx.user, fx.yearId);
+    expect(reloaded.settings.appearance).toMatchObject({
+      direction: 'ltr',
+      tableOrientation: 'course_on_top',
+    });
+    expect(reloaded.settings.labels).toMatchObject({
+      studentName: 'اسم الطالب',
+      classSection: 'الصف والشعبة',
+      courses: 'المواد',
+    });
+    // An explicit "off" is respected; the other signature keeps its default.
+    expect(reloaded.settings.visibility.schoolSignature).toBe(false);
+    expect(reloaded.settings.visibility.parentSignature).toBe(true);
+
+    // The Grade Form record itself is never modified.
+    const form = await prisma.gradeForm.findFirstOrThrow({
+      where: { yearId: fx.yearId },
+      select: { direction: true, tableFormat: true },
+    });
+    expect(form).toEqual({ direction: 'rtl', tableFormat: 'standard' });
+
+    // The old year has no override and keeps its Grade Form behaviour.
+    const oldYear = await settings.getSettings(fx.user, fx.oldYearId);
+    expect(oldYear.settings.appearance.direction).toBe('form');
+
+    // Invalid values are rejected by the API.
+    expect(
+      await validationError(UpdateGradeCardSettingsDto, {
+        appearance: { direction: 'up', tableOrientation: 'diagonal' },
+      }),
+    ).toEqual(
+      expect.objectContaining({
+        'appearance.direction': expect.stringMatching(/./) as unknown,
+        'appearance.tableOrientation': expect.stringMatching(/./) as unknown,
+      }),
+    );
+  });
+
+  it('delivers the year settings to the public online (parent) card', async () => {
+    await settings.updateSettings(
+      fx.user,
+      fx.yearId,
+      fullSettings({
+        labels: { studentName: 'Nom complet', courses: 'Matières' },
+        appearance: { direction: 'rtl', tableOrientation: 'grade_on_top' },
+      }),
+    );
+    // A different school with the same year title is unaffected.
+    await settings.updateSettings(fx.otherUser, fx.otherYearId, {
+      labels: { studentName: 'Other school' },
+      appearance: { direction: 'ltr' },
+    });
+    const parentUser = {
+      id: fx.parentPersonId,
+      username: 'parent',
+      role: 'parent',
+      parentId: fx.parentId,
+      sessionId: 'p',
+    } as AuthenticatedParent;
+    const external = await parentService.getGradeCard(parentUser, {
+      registrationId: fx.amal.registrationId,
+    });
+    expect(external.cardSettings?.yearId).toBe(fx.yearId);
+    expect(external.cardSettings?.labels).toMatchObject({
+      studentName: 'Nom complet',
+      courses: 'Matières',
+    });
+    expect(external.cardSettings?.appearance).toMatchObject({
+      direction: 'rtl',
+      tableOrientation: 'grade_on_top',
+    });
+    expect(external.cardSettings?.visibility.parentSignature).toBe(true);
+    // The API keeps reporting the Grade Form values; the override is applied
+    // by the shared card renderer (Flutter clients are unaffected).
+    expect(external.gradeForm?.direction).toBe('rtl');
+  });
 });
