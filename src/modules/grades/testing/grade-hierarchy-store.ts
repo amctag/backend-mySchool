@@ -341,6 +341,8 @@ export class GradeHierarchyStore {
       findUnique: async ({ where }: { where: Where }) =>
         this.persons.find((row) => row.id === where.id) ?? null,
     },
+    // No saved grade card settings: cards use the default presentation.
+    gradeCardSetting: { findUnique: async () => null },
     school: {
       findUnique: async ({ where }: { where: Where }) =>
         this.schools.find((row) => row.id === where.id) ?? null,

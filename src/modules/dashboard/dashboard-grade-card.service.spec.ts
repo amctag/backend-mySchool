@@ -191,6 +191,8 @@ class FakeGradeStore {
     $queryRaw: async () => [],
     $executeRaw: async () => 0,
     person: { findUnique: async () => ({ id: 1 }) },
+    // No saved grade card settings: cards use the default presentation.
+    gradeCardSetting: { findUnique: async () => null },
     school: {
       findUnique: async () => ({ teachersCanPublishGrades: true }),
     },

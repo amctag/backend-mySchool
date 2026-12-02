@@ -41,6 +41,8 @@ import { DashboardRegistrationsController } from './dashboard-registrations.cont
 import { DashboardRegistrationsService } from './dashboard-registrations.service';
 import { DashboardGradesController } from './dashboard-grades.controller';
 import { DashboardGradesService } from './dashboard-grades.service';
+import { DashboardGradeCardSettingsController } from './dashboard-grade-card-settings.controller';
+import { DashboardGradeCardSettingsService } from './dashboard-grade-card-settings.service';
 import { DashboardGradeFormsController } from './dashboard-grade-forms.controller';
 import { DashboardGradeFormsService } from './dashboard-grade-forms.service';
 import { DashboardParentsController } from './dashboard-parents.controller';
@@ -89,6 +91,7 @@ import { MediaUploadService } from '../../upload/media-upload.service';
     DashboardExamSchedulesController,
     DashboardRegistrationsController,
     DashboardGradesController,
+    DashboardGradeCardSettingsController,
     DashboardGradeFormsController,
     DashboardAttendancesController,
     DashboardAttendanceReasonsController,
@@ -123,6 +126,7 @@ import { MediaUploadService } from '../../upload/media-upload.service';
     DashboardExamSchedulesService,
     DashboardRegistrationsService,
     DashboardGradesService,
+    DashboardGradeCardSettingsService,
     DashboardGradeFormsService,
     DashboardAttendancesService,
     DashboardAttendanceReasonsService,

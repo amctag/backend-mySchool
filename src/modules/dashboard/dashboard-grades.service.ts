@@ -40,6 +40,8 @@ import {
   loadGradeHierarchyDiagnostics,
   runSerializableTransaction,
 } from '../grades/grade-hierarchy';
+import { loadGradeCardPresentation } from './dashboard-grade-card-settings.service';
+import { isSafeHexColor } from './grade-card-settings';
 
 type AbstractGradeRecipe = {
   gradeTypeId: number;
@@ -170,6 +172,50 @@ type GradeSheetRecord = {
     };
   }>;
 };
+
+/** Grade Form background is free text; only a plain hex colour reaches CSS. */
+function safeGradeBackground(value: string | null | undefined): string | null {
+  const color = value?.trim() ?? '';
+  return isSafeHexColor(color) ? color.toLowerCase() : null;
+}
+
+/**
+ * Competition ranking ("1, 2, 2, 4") by average, highest first. Entries
+ * without an average (incomplete results) are not ranked.
+ */
+export function competitionRanks<K>(
+  entries: Array<{ key: K; average: number | null }>,
+): Map<K, number> {
+  const ranked = entries
+    .filter(
+      (entry): entry is { key: K; average: number } => entry.average != null,
+    )
+    .sort((a, b) => b.average - a.average);
+  const ranks = new Map<K, number>();
+  ranked.forEach((entry, index) => {
+    const previous = ranked[index - 1];
+    ranks.set(
+      entry.key,
+      previous && previous.average === entry.average
+        ? ranks.get(previous.key)!
+        : index + 1,
+    );
+  });
+  return ranks;
+}
+
+function rankedCountOf(
+  ranks: Map<number, Map<number, number | null>>,
+  gradeTypeId: number,
+): number {
+  let count = 0;
+  for (const byType of ranks.values()) {
+    if (byType.get(gradeTypeId) != null) {
+      count += 1;
+    }
+  }
+  return count;
+}
 
 @Injectable()
 export class DashboardGradesService {
@@ -418,13 +464,204 @@ export class DashboardGradesService {
       }
     }
 
-    return this.buildGradeCard(
+    const { card } = this.buildGradeCard(
       context,
       registration,
       gradeDetails,
       hiddenDirectParentKeys,
       query,
-    ).card;
+    );
+
+    // Presentation settings of the card's own academic year (never the
+    // school's current year). They change what is printed, not the grades.
+    const cardSettings = await loadGradeCardPresentation(
+      this.prisma,
+      schoolId,
+      section.yearId,
+    );
+    card.cardSettings = cardSettings;
+
+    if (cardSettings.visibility.ranking && !query.hideGrades) {
+      const ranks = await this.sectionRanks(schoolId, context, section, query);
+      const own = ranks.get(registration.id);
+      for (const type of card.gradeTypes) {
+        type.rank = own?.get(type.gradeTypeId) ?? null;
+        type.rankedCount = rankedCountOf(ranks, type.gradeTypeId);
+      }
+    }
+    if (cardSettings.visibility.absenceDays) {
+      card.absenceDays = await this.absenceDays(
+        schoolId,
+        section.id,
+        registration.student.id,
+      );
+    }
+    return card;
+  }
+
+  /**
+   * Rank of every active student of the section, per assessment, computed
+   * with the same buildGradeCard calculation and the same visibility rules as
+   * the requested card (published grades only for parents). Competition
+   * ranking ("1, 2, 2, 4") by average; incomplete results are not ranked.
+   * Two queries for the whole section (no per-student queries).
+   */
+  private async sectionRanks(
+    schoolId: number,
+    context: GradeCardContext,
+    section: GradeCardRegistration['section'],
+    query: DashboardGradeCardOptions,
+  ): Promise<Map<number, Map<number, number | null>>> {
+    const { courseIds, gradeTypeIds, childrenByParent } = context;
+    const registrations = await this.prisma.registration.findMany({
+      where: { sectionId: section.id, schoolId, status: true },
+      select: {
+        id: true,
+        student: {
+          select: {
+            id: true,
+            person: {
+              select: { firstName: true, middleName: true, lastName: true },
+            },
+          },
+        },
+      },
+    });
+    const registrationIds = registrations.map((row) => row.id);
+    const sheetFilter = {
+      schoolId,
+      sectionId: section.id,
+      ...(gradeTypeIds.length > 0 ? { gradeTypeId: { in: gradeTypeIds } } : {}),
+    };
+    const [details, hiddenParents] =
+      registrationIds.length > 0 && courseIds.length > 0
+        ? await Promise.all([
+            this.prisma.gradeDetail.findMany({
+              where: {
+                registrationId: { in: registrationIds },
+                gradeSheet: {
+                  ...sheetFilter,
+                  courseId: { in: courseIds },
+                  ...(query.publishedOnly
+                    ? { publishDate: { not: null, lte: new Date() } }
+                    : {}),
+                },
+              },
+              select: {
+                registrationId: true,
+                grade: true,
+                comment: true,
+                gradeSheet: {
+                  select: { courseId: true, gradeTypeId: true, maxGrade: true },
+                },
+              },
+            }),
+            query.publishedOnly && childrenByParent.size > 0
+              ? this.prisma.gradeDetail.findMany({
+                  where: {
+                    registrationId: { in: registrationIds },
+                    grade: { not: null },
+                    gradeSheet: {
+                      ...sheetFilter,
+                      courseId: { in: [...childrenByParent.keys()] },
+                    },
+                  },
+                  select: {
+                    registrationId: true,
+                    gradeSheet: {
+                      select: { courseId: true, gradeTypeId: true },
+                    },
+                  },
+                })
+              : Promise.resolve([]),
+          ])
+        : [[], []];
+
+    const detailsByRegistration = new Map<number, GradeCardDetailRow[]>();
+    for (const row of details) {
+      const list = detailsByRegistration.get(row.registrationId) ?? [];
+      list.push(row);
+      detailsByRegistration.set(row.registrationId, list);
+    }
+    const hiddenByRegistration = new Map<number, Set<string>>();
+    for (const row of hiddenParents) {
+      const set =
+        hiddenByRegistration.get(row.registrationId) ?? new Set<string>();
+      set.add(`${row.gradeSheet.courseId}-${row.gradeSheet.gradeTypeId}`);
+      hiddenByRegistration.set(row.registrationId, set);
+    }
+
+    const averages = new Map<number, Map<number, number | null>>();
+    for (const registration of registrations) {
+      const { card } = this.buildGradeCard(
+        context,
+        { id: registration.id, student: registration.student, section },
+        detailsByRegistration.get(registration.id) ?? [],
+        hiddenByRegistration.get(registration.id) ?? new Set<string>(),
+        { publishedOnly: query.publishedOnly, includeConflictWarnings: false },
+      );
+      for (const type of card.gradeTypes) {
+        const byType =
+          averages.get(type.gradeTypeId) ?? new Map<number, number | null>();
+        byType.set(
+          registration.id,
+          type.passed == null ? null : type.scaledAverage,
+        );
+        averages.set(type.gradeTypeId, byType);
+      }
+    }
+
+    const result = new Map<number, Map<number, number | null>>();
+    for (const [gradeTypeId, byRegistration] of averages) {
+      const ranks = competitionRanks(
+        [...byRegistration].map(([key, average]) => ({ key, average })),
+      );
+      for (const registration of registrations) {
+        const own =
+          result.get(registration.id) ?? new Map<number, number | null>();
+        own.set(gradeTypeId, ranks.get(registration.id) ?? null);
+        result.set(registration.id, own);
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Days with a recorded absence (absent or excused; late is not an absence)
+   * in the section's daily attendance. Only section-level registers count:
+   * when the school takes attendance per course there is no reliable daily
+   * figure, so null is returned instead of an invented number.
+   */
+  private async absenceDays(
+    schoolId: number,
+    sectionId: number,
+    studentId: number,
+  ): Promise<number | null> {
+    const school = await this.prisma.school.findUnique({
+      where: { id: schoolId },
+      select: { attendanceMode: true },
+    });
+    if (!school || school.attendanceMode === 'teacher_course') {
+      return null;
+    }
+    const rows = await this.prisma.attendanceDetail.findMany({
+      where: {
+        studentId,
+        deletedAt: null,
+        status: { in: ['absent', 'excused'] },
+        attendance: {
+          sectionId,
+          courseId: null,
+          deletedAt: null,
+          status: true,
+          section: { schoolId },
+        },
+      },
+      select: { attendance: { select: { date: true } } },
+    });
+    return new Set(
+      rows.map((row) => row.attendance.date.toISOString().slice(0, 10)),
+    ).size;
   }
 
   /**
@@ -454,6 +691,7 @@ export class DashboardGradesService {
           gradeFormatId: true,
           average: true,
           minimum: true,
+          gradeBackground: true,
         },
       }),
       this.prisma.classCourse.findMany({
@@ -870,6 +1108,7 @@ export class DashboardGradesService {
             gradeFormatId,
             average: Number(gradeFormRow.average),
             minimum: Number(gradeFormRow.minimum),
+            gradeBackground: safeGradeBackground(gradeFormRow.gradeBackground),
           }
         : null,
       courses,
@@ -1125,17 +1364,20 @@ export class DashboardGradesService {
       }));
     }
 
-    // Competition ranking ("1, 2, 2, 4") by average, complete results only.
-    const ranked = students
-      .filter((student) => student.result !== 'incomplete' && student.scaledAverage != null)
-      .sort((a, b) => b.scaledAverage! - a.scaledAverage!);
-    ranked.forEach((student, index) => {
-      const previous = ranked[index - 1];
-      student.rank =
-        previous && previous.scaledAverage === student.scaledAverage
-          ? previous.rank
-          : index + 1;
-    });
+    const ranks = competitionRanks(
+      students.map((student) => ({
+        key: student.registrationId,
+        average: student.result === 'incomplete' ? null : student.scaledAverage,
+      })),
+    );
+    for (const student of students) {
+      student.rank = ranks.get(student.registrationId) ?? null;
+    }
+    const cardSettings = await loadGradeCardPresentation(
+      this.prisma,
+      schoolId,
+      section.yearId,
+    );
 
     const passed = students.filter((student) => student.result === 'passed').length;
     const failed = students.filter((student) => student.result === 'failed').length;
@@ -1158,8 +1400,10 @@ export class DashboardGradesService {
             gradeFormatId: Number(gradeFormRow.gradeFormatId ?? 1),
             average: Number(gradeFormRow.average),
             minimum: Number(gradeFormRow.minimum),
+            gradeBackground: safeGradeBackground(gradeFormRow.gradeBackground),
           }
         : null,
+      cardSettings,
       periods,
       selected:
         selectedTypeId == null || !selectedPeriod

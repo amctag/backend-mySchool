@@ -43,6 +43,7 @@ model School {
   albums                 Album[]
   grades                 Grade[]
   gradeForms             GradeForm[]
+  gradeCardSettings      GradeCardSetting[]
   gradeTypes             GradeType[]
   registrations          Registration[]
   teacherTasks           TeacherTask[]
@@ -274,6 +275,7 @@ model Year {
   albums                         Album[]
   examSchedules                  ExamSchedule[]
   gradeForms                     GradeForm[]
+  gradeCardSettings              GradeCardSetting[]
   accountingRegistrationPackages AccountingRegistrationPackage[]
   installments                   Installment[]
 
@@ -1076,6 +1078,40 @@ model GradeForm {
 
   @@index([schoolId, yearId])
   @@map("grade_form")
+}
+
+/// Grade card presentation settings for one school and one academic year.
+/// Presentation only: never read by the grade calculation. Grade Forms keep
+/// assessment columns, formulas, maximum marks, scale, pass minimum and format.
+model GradeCardSetting {
+  id                 Int      @id @default(autoincrement())
+  schoolId           Int      @map("school_id")
+  yearId             Int      @map("year_id")
+  leftSchoolName     String   @default("") @map("left_school_name") @db.VarChar(255)
+  rightSchoolName    String   @default("") @map("right_school_name") @db.VarChar(255)
+  leftSchoolAddress  String   @default("") @map("left_school_address") @db.VarChar(500)
+  rightSchoolAddress String   @default("") @map("right_school_address") @db.VarChar(500)
+  leftSchoolPhones   String   @default("") @map("left_school_phones") @db.VarChar(255)
+  rightSchoolPhones  String   @default("") @map("right_school_phones") @db.VarChar(255)
+  logoUrl            String?  @map("logo_url") @db.VarChar(500)
+  slogan             String   @default("") @db.VarChar(500)
+  cardTitle          String   @default("") @map("card_title") @db.VarChar(255)
+  footerText         String   @default("") @map("footer_text") @db.VarChar(1000)
+  /// Display labels keyed by GRADE_CARD_LABEL_KEYS; empty = built-in label.
+  labels             Json     @default("{}")
+  /// Validated hex colours and bounded numeric/enum options.
+  appearance         Json     @default("{}")
+  /// Booleans keyed by GRADE_CARD_VISIBILITY_KEYS.
+  visibility         Json     @default("{}")
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  school School @relation(fields: [schoolId], references: [id], onDelete: Restrict)
+  year   Year   @relation(fields: [yearId], references: [id], onDelete: Cascade)
+
+  @@unique([schoolId, yearId])
+  @@index([yearId])
+  @@map("grade_card_settings")
 }
 
 model GradeFormClass {

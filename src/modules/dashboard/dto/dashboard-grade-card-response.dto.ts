@@ -1,4 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { GradeCardPresentationDto } from './dashboard-grade-card-settings.dto';
 
 export class DashboardGradeCardStudentDto {
   @ApiProperty({ example: 1 })
@@ -56,6 +57,14 @@ export class DashboardGradeCardFormDto {
     description: 'Pass minimum for نتيجة (ناجح / راسب)',
   })
   minimum!: number;
+
+  @ApiPropertyOptional({
+    nullable: true,
+    example: '#8ecdb3',
+    description:
+      'Grade Form background as a validated hex colour (fallback card colour); null when unset or invalid',
+  })
+  gradeBackground?: string | null;
 }
 
 export class DashboardGradeCardCourseDto {
@@ -178,6 +187,20 @@ export class DashboardGradeCardGradeTypeDto {
     description: 'scaledAverage formatted by grade_form.gradeFormatId',
   })
   displayAverage!: string | null;
+
+  @ApiPropertyOptional({
+    nullable: true,
+    example: 2,
+    description:
+      'Competition rank in the section for this assessment (1, 2, 2, 4). Present only when the grade card settings of the year show the ranking; null when the result is incomplete.',
+  })
+  rank?: number | null;
+
+  @ApiPropertyOptional({
+    example: 24,
+    description: 'Number of ranked students (complete results) in the section',
+  })
+  rankedCount?: number;
 }
 
 export class DashboardGradeCardCellDto {
@@ -240,4 +263,19 @@ export class DashboardGradeCardResponseDto {
     description: 'Sum of all course coefficients (reference max for matrix totals)',
   })
   coefficientsTotal!: number;
+
+  @ApiPropertyOptional({
+    type: GradeCardPresentationDto,
+    description:
+      'Presentation settings of the academic year of the card (header, labels, colours, visibility, footer). Display only; does not affect any grade.',
+  })
+  cardSettings?: GradeCardPresentationDto;
+
+  @ApiPropertyOptional({
+    nullable: true,
+    example: 3,
+    description:
+      'Days with a recorded absence in the daily attendance of the section. Present only when the settings show absence days; null when the school records attendance per course.',
+  })
+  absenceDays?: number | null;
 }

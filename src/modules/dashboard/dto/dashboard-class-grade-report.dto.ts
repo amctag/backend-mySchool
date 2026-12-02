@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import { IsInt, IsOptional, Min } from 'class-validator';
+import { GradeCardPresentationDto } from './dashboard-grade-card-settings.dto';
 
 export class DashboardClassGradeReportQueryDto {
   @ApiProperty({ example: 57 })
@@ -160,7 +161,15 @@ export class DashboardClassGradeReportResponseDto {
     gradeFormatId: number;
     average: number;
     minimum: number;
+    gradeBackground: string | null;
   } | null;
+
+  @ApiProperty({
+    type: GradeCardPresentationDto,
+    description:
+      'Grade card settings of the section academic year (branding, labels, colours, summary-column visibility)',
+  })
+  cardSettings!: GradeCardPresentationDto;
 
   @ApiProperty({ type: [ClassGradeReportPeriodDto] })
   periods!: ClassGradeReportPeriodDto[];
