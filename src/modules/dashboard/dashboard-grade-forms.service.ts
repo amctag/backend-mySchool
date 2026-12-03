@@ -49,6 +49,23 @@ type GradeFormRecord = Prisma.GradeFormGetPayload<{
   include: typeof gradeFormInclude;
 }>;
 
+type ExpressionTypeOption = {
+  id: number;
+  title: string;
+  /** Already in the saved expression of the edited type. */
+  used: boolean;
+  position: number;
+  isCalculated: boolean;
+  /** Already depends on the edited type. */
+  circular: boolean;
+  /** Assigned to this grade form (as a visible or hidden row). */
+  inForm: boolean;
+  /** A visible column of this grade form. */
+  visibleColumn: boolean;
+  /** Calculated type without a formula on this form: not selectable. */
+  calculatedOutsideForm: boolean;
+};
+
 @Injectable()
 export class DashboardGradeFormsService {
   constructor(private readonly prisma: PrismaService) {}
@@ -350,68 +367,121 @@ export class DashboardGradeFormsService {
   }
 
   /**
-   * Every grade type of this grade form (all terms and assessments, including
-   * calculated ones) except the one being edited, in the form's order. No
-   * pagination: the list is scoped to one form. Each option says whether it
-   * is already in the expression and whether choosing it would create a
-   * circular dependency.
+   * Expression sources: the school's whole grade type catalogue (active
+   * school and global types, as on /grades/by-type), not only the rows of
+   * this form, so hidden ingredients (quizzes, exams) can be combined without
+   * becoming grade card columns. This form's rows come first in form order,
+   * then the rest of the catalogue in catalogue order. Not paginated.
+   *
+   * Excluded: the edited type. Flagged (shown, not selectable): types that
+   * already depend on the edited one (circular) and calculated types that are
+   * not on this form (this form has no formula for them, so they have no value).
    */
   async listGradeFormExpressionTypes(
     user: AuthenticatedSchool,
     gradeFormId: number,
     detailId: number,
-  ): Promise<{
-    items: Array<{
-      id: number;
-      title: string;
-      used: boolean;
-      position: number;
-      isCalculated: boolean;
-      circular: boolean;
-    }>;
-    total: number;
-  }> {
+  ): Promise<{ items: ExpressionTypeOption[]; total: number }> {
     const detail = await this.findGradeFormDetailForSchool(
       user.schoolId,
       gradeFormId,
       detailId,
     );
-    const { details, edges } = await this.loadExpressionGraph(gradeFormId);
+    const [{ details, edges }, catalogue] = await Promise.all([
+      this.loadExpressionGraph(gradeFormId),
+      this.loadGradeTypeCatalogue(user.schoolId),
+    ]);
     const used = new Set(
       details
         .filter((row) => row.id === detailId)
         .flatMap((row) => row.sources),
     );
-
-    const options = new Map<
-      number,
-      {
-        id: number;
-        title: string;
-        used: boolean;
-        position: number;
-        isCalculated: boolean;
-        circular: boolean;
-      }
-    >();
+    const formRows = new Map<number, (typeof details)[number]>();
     for (const row of details) {
-      if (row.id === detailId || row.gradeTypeId === detail.gradeTypeId) {
-        continue;
+      if (!formRows.has(row.gradeTypeId)) {
+        formRows.set(row.gradeTypeId, row);
       }
-      if (options.has(row.gradeTypeId)) {
-        continue;
+    }
+
+    const options = new Map<number, ExpressionTypeOption>();
+    const add = (type: {
+      id: number;
+      title: string;
+      isAbstract: boolean;
+      position: number;
+    }) => {
+      if (type.id === detail.gradeTypeId || options.has(type.id)) {
+        return;
       }
-      options.set(row.gradeTypeId, {
+      const row = formRows.get(type.id);
+      options.set(type.id, {
+        id: type.id,
+        title: type.title,
+        used: used.has(type.id),
+        position: type.position,
+        isCalculated: type.isAbstract || (row?.sources.length ?? 0) > 0,
+        circular: wouldCreateCycle(detail.gradeTypeId, type.id, edges),
+        inForm: row != null,
+        visibleColumn: row?.isVisible === true,
+        calculatedOutsideForm: row == null && type.isAbstract,
+      });
+    };
+    for (const row of details) {
+      add({
         id: row.gradeTypeId,
         title: row.title,
-        used: used.has(row.gradeTypeId),
+        isAbstract: row.isAbstract,
         position: row.position,
-        isCalculated: row.isAbstract || row.sources.length > 0,
-        circular: wouldCreateCycle(detail.gradeTypeId, row.gradeTypeId, edges),
       });
+    }
+    for (const type of catalogue) {
+      add(type);
     }
     const items = [...options.values()];
     return { items, total: items.length };
+  }
+
+  /** Active grade types of the school plus global ones (the /grades/by-type list). */
+  private loadGradeTypeCatalogue(schoolId: number) {
+    return this.prisma.gradeType.findMany({
+      where: { status: true, OR: [{ schoolId }, { schoolId: null }] },
+      select: { id: true, title: true, isAbstract: true, position: true },
+      orderBy: [{ position: 'asc' }, { id: 'asc' }],
+    });
+  }
+
+  /**
+   * A source must be an active grade type of this school (or a global one).
+   * It does not have to be a row or visible column of this form. A
+   * calculated type is accepted only when this form holds its formula.
+   */
+  private async assertExpressionSource(
+    schoolId: number,
+    gradeFormId: number,
+    sourceGradeTypeId: number,
+  ): Promise<void> {
+    const type = await this.prisma.gradeType.findFirst({
+      where: {
+        id: sourceGradeTypeId,
+        status: true,
+        OR: [{ schoolId }, { schoolId: null }],
+      },
+      select: { id: true, title: true, isAbstract: true },
+    });
+    if (!type) {
+      throw new BadRequestException('Grade type not found');
+    }
+    if (type.isAbstract) {
+      const inForm = await this.prisma.gradeFormDetail.findFirst({
+        where: { gradeFormId, gradeTypeId: sourceGradeTypeId },
+        select: { id: true },
+      });
+      if (!inForm) {
+        throw new BadRequestException(
+          `"${type.title}" is a calculated grade type that is not part of this grade form, so it has no value here`,
+        );
+      }
+    }
   }
 
   /** Form details in form order with their active expression sources. */
@@ -422,6 +492,7 @@ export class DashboardGradeFormsService {
         id: true,
         gradeTypeId: true,
         position: true,
+        isVisible: true,
         gradeType: { select: { title: true, isAbstract: true } },
         percentages: {
           where: { status: true, sourceGradeTypeId: { not: null } },
@@ -434,6 +505,7 @@ export class DashboardGradeFormsService {
       id: row.id,
       gradeTypeId: row.gradeTypeId,
       position: row.position,
+      isVisible: row.isVisible,
       title: row.gradeType.title,
       isAbstract: row.gradeType.isAbstract,
       sources: row.percentages
@@ -624,21 +696,11 @@ export class DashboardGradeFormsService {
           'Expression cannot use the same grade type as this detail',
         );
       }
-      await this.assertGradeTypeForSchool(user.schoolId, item.sourceGradeTypeId);
-
-      const relatedDetail = await this.prisma.gradeFormDetail.findFirst({
-        where: {
-          gradeFormId,
-          gradeTypeId: item.sourceGradeTypeId,
-          id: { not: detailId },
-        },
-        select: { id: true },
-      });
-      if (!relatedDetail) {
-        throw new BadRequestException(
-          'Related grade type must belong to this grade form',
-        );
-      }
+      await this.assertExpressionSource(
+        user.schoolId,
+        gradeFormId,
+        item.sourceGradeTypeId,
+      );
     }
 
     await this.assertNoCircularExpression(
@@ -683,19 +745,11 @@ export class DashboardGradeFormsService {
       );
     }
 
-    const relatedDetail = await this.prisma.gradeFormDetail.findFirst({
-      where: {
-        gradeFormId,
-        gradeTypeId: body.sourceGradeTypeId,
-        id: { not: detailId },
-      },
-      select: { id: true },
-    });
-    if (!relatedDetail) {
-      throw new BadRequestException(
-        'Related grade type must belong to this grade form',
-      );
-    }
+    await this.assertExpressionSource(
+      user.schoolId,
+      gradeFormId,
+      body.sourceGradeTypeId,
+    );
 
     const existing = await this.prisma.gradeFormPercentage.findFirst({
       where: {

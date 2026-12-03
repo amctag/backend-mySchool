@@ -78,13 +78,33 @@ export class DashboardGradeFormExpressionTypeOptionDto {
       'True when this type already depends on the edited type, so using it would create a circular dependency',
   })
   circular!: boolean;
+
+  @ApiProperty({
+    example: false,
+    description:
+      'Assigned to this grade form (visible or hidden row). Catalogue types outside the form are allowed as hidden ingredients.',
+  })
+  inForm!: boolean;
+
+  @ApiProperty({
+    example: false,
+    description: 'A visible column of this grade form',
+  })
+  visibleColumn!: boolean;
+
+  @ApiProperty({
+    example: false,
+    description:
+      'Calculated type that is not on this form (no formula here); listed but not selectable',
+  })
+  calculatedOutsideForm!: boolean;
 }
 
 export class DashboardGradeFormExpressionTypesResponseDto {
   @ApiProperty({
     type: [DashboardGradeFormExpressionTypeOptionDto],
     description:
-      'Every grade type of the grade form except the edited one, in form order (not paginated)',
+      'The school grade type catalogue (form rows first, in form order) except the edited type; not paginated',
   })
   items!: DashboardGradeFormExpressionTypeOptionDto[];
 
