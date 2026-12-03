@@ -1,4 +1,3 @@
-import { competitionRanks } from './dashboard-grades.service';
 import {
   DEFAULT_GRADE_CARD_APPEARANCE,
   DEFAULT_GRADE_CARD_VISIBILITY,
@@ -87,16 +86,5 @@ describe('grade card settings resolver', () => {
       ),
     ).toBe(false);
     expect(safeLogo('https://cdn.example.test/a.png" onerror="x')).toBeNull();
-  });
-
-  it('ranks by average with ties sharing a rank and incomplete results unranked', () => {
-    const ranks = competitionRanks([
-      { key: 'a', average: 15.2 },
-      { key: 'b', average: 15.5 },
-      { key: 'c', average: 15.2 },
-      { key: 'd', average: null },
-      { key: 'e', average: 9 },
-    ]);
-    expect(Object.fromEntries(ranks)).toEqual({ b: 1, a: 2, c: 2, e: 4 });
   });
 });

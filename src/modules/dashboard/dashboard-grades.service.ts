@@ -42,6 +42,7 @@ import {
 } from '../grades/grade-hierarchy';
 import { loadGradeCardPresentation } from './dashboard-grade-card-settings.service';
 import { isSafeHexColor } from './grade-card-settings';
+import { denseRanks } from './grade-ranking';
 
 type AbstractGradeRecipe = {
   gradeTypeId: number;
@@ -177,31 +178,6 @@ type GradeSheetRecord = {
 function safeGradeBackground(value: string | null | undefined): string | null {
   const color = value?.trim() ?? '';
   return isSafeHexColor(color) ? color.toLowerCase() : null;
-}
-
-/**
- * Competition ranking ("1, 2, 2, 4") by average, highest first. Entries
- * without an average (incomplete results) are not ranked.
- */
-export function competitionRanks<K>(
-  entries: Array<{ key: K; average: number | null }>,
-): Map<K, number> {
-  const ranked = entries
-    .filter(
-      (entry): entry is { key: K; average: number } => entry.average != null,
-    )
-    .sort((a, b) => b.average - a.average);
-  const ranks = new Map<K, number>();
-  ranked.forEach((entry, index) => {
-    const previous = ranked[index - 1];
-    ranks.set(
-      entry.key,
-      previous && previous.average === entry.average
-        ? ranks.get(previous.key)!
-        : index + 1,
-    );
-  });
-  return ranks;
 }
 
 function rankedCountOf(
@@ -502,8 +478,8 @@ export class DashboardGradesService {
   /**
    * Rank of every active student of the section, per assessment, computed
    * with the same buildGradeCard calculation and the same visibility rules as
-   * the requested card (published grades only for parents). Competition
-   * ranking ("1, 2, 2, 4") by average; incomplete results are not ranked.
+   * the requested card (published grades only for parents). Dense
+   * ranking ("1, 1, 2, 3") by average; incomplete results are not ranked.
    * Two queries for the whole section (no per-student queries).
    */
   private async sectionRanks(
@@ -613,7 +589,7 @@ export class DashboardGradesService {
 
     const result = new Map<number, Map<number, number | null>>();
     for (const [gradeTypeId, byRegistration] of averages) {
-      const ranks = competitionRanks(
+      const ranks = denseRanks(
         [...byRegistration].map(([key, average]) => ({ key, average })),
       );
       for (const registration of registrations) {
@@ -1364,7 +1340,7 @@ export class DashboardGradesService {
       }));
     }
 
-    const ranks = competitionRanks(
+    const ranks = denseRanks(
       students.map((student) => ({
         key: student.registrationId,
         average: student.result === 'incomplete' ? null : student.scaledAverage,

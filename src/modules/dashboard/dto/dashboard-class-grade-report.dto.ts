@@ -123,7 +123,7 @@ export class ClassGradeReportStudentDto {
   @ApiPropertyOptional({
     nullable: true,
     description:
-      'Competition rank (1, 2, 2, 4) by average among students with a complete result; null when incomplete',
+      'Dense rank (1, 1, 2, 3) by average among students with a complete result; null when incomplete',
   })
   rank!: number | null;
 

@@ -1645,7 +1645,7 @@ describeIntegration('ClassCourse hierarchy services (PostgreSQL)', () => {
         marksSum: 0,
         scaledAverage: 0,
         result: 'failed',
-        rank: 5,
+        rank: 4, // dense: after Elie 1, Amal & Fadi 2, Basel 3
       });
       expect(by(fx.reg.dina).cells[String(fx.c.reading.id)].score).toBe(0);
       expect(by(fx.reg.carla)).toMatchObject({
@@ -1657,7 +1657,7 @@ describeIntegration('ClassCourse hierarchy services (PostgreSQL)', () => {
         score: null,
         incomplete: true,
       });
-      expect(by(fx.reg.basel).rank).toBe(4);
+      expect(by(fx.reg.basel).rank).toBe(3);
       expect(result.summary).toEqual({
         totalStudents: 6,
         passed: 3,

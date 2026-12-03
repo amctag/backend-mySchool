@@ -192,7 +192,7 @@ export class DashboardGradeCardGradeTypeDto {
     nullable: true,
     example: 2,
     description:
-      'Competition rank in the section for this assessment (1, 2, 2, 4). Present only when the grade card settings of the year show the ranking; null when the result is incomplete.',
+      'Dense rank in the section for this assessment (1, 1, 2, 3): equal averages share a rank and the next average takes the next rank. Present only when the grade card settings of the year show the ranking; null when the result is incomplete.',
   })
   rank?: number | null;
 
